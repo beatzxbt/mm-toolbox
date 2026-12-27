@@ -92,6 +92,9 @@ class Logger:
         self._atexit_callback: Callable[[], None] | None = callback
         atexit.register(callback)
         self._atexit_finalizer = weakref.finalize(self, atexit.unregister, callback)
+        # Do not run unregister via weakref's own atexit hook (LIFO could
+        # unregister `callback` before atexit flushes a live Logger on exit).
+        self._atexit_finalizer.atexit = False
 
     def _should_flush(self) -> bool:
         """Determine whether the internal buffer meets flush criteria.

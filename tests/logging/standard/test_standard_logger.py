@@ -475,6 +475,7 @@ class TestLoggerValidation:
 
         def make_ref() -> weakref.ref[Logger]:
             logger = Logger(config=LoggerConfig(do_stdout=False))
+            assert logger._atexit_finalizer.atexit is False
             return weakref.ref(logger)
 
         ref = make_ref()
