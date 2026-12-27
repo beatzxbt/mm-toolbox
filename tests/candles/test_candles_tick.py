@@ -1,89 +1,29 @@
-import unittest
+"""Tick-count triggers across shared deterministic trade scenarios."""
+
+import pytest
 
 from mm_toolbox.candles import TickCandles
-from mm_toolbox.time import time_ms
+from tests.candles.bank import TICK_SCENARIOS, Scenario, assert_scenario
 
 
-class TestTickCandles(unittest.TestCase):
-    def setUp(self):
-        self.dummy_ms = time_ms()
-        self.candles = TickCandles(ticks_per_bucket=3, num_candles=5)
-
-    def test_update(self):
-        self.candles.update(timestamp=self.dummy_ms, side=0.0, price=114.0, size=8.0)
-
-        current_candle = self.candles.current_candle
-        self.assertEqual(current_candle[0], 114.0)
-        self.assertEqual(current_candle[1], 114.0)
-        self.assertEqual(current_candle[2], 114.0)
-        self.assertEqual(current_candle[3], 114.0)
-        self.assertEqual(current_candle[4], 8.0)
-        self.assertEqual(current_candle[5], 0.0)
-        self.assertEqual(current_candle[7], 1.0)
-        self.assertEqual(current_candle[8], self.dummy_ms)
-        self.assertEqual(current_candle[9], self.dummy_ms)
-        self.assertTrue(self.candles.ringbuffer.is_empty)
-
-    def test_stale_update(self):
-        # Real update
-        self.candles.update(timestamp=self.dummy_ms, side=0.0, price=114.0, size=8.0)
-
-        current_candle = self.candles.current_candle
-        self.assertEqual(current_candle[0], 114.0)
-        self.assertEqual(current_candle[1], 114.0)
-        self.assertEqual(current_candle[2], 114.0)
-        self.assertEqual(current_candle[3], 114.0)
-        self.assertEqual(current_candle[4], 8.0)
-        self.assertEqual(current_candle[5], 0.0)
-        self.assertEqual(current_candle[7], 1.0)
-        self.assertEqual(current_candle[8], self.dummy_ms)
-        self.assertEqual(current_candle[9], self.dummy_ms)
-        self.assertTrue(self.candles.ringbuffer.is_empty)
-
-        # Delayed/stale update
-        self.candles.update(
-            timestamp=self.dummy_ms - (10.0 * 1000.0),  # 10s older
-            side=1.0,
-            price=111.0,
-            size=10.5,
-        )
-
-        # All candle properties are unchanged
-        current_candle = self.candles.current_candle
-        self.assertEqual(current_candle[0], 114.0)
-        self.assertEqual(current_candle[1], 114.0)
-        self.assertEqual(current_candle[2], 114.0)
-        self.assertEqual(current_candle[3], 114.0)
-        self.assertEqual(current_candle[4], 8.0)
-        self.assertEqual(current_candle[5], 0.0)
-        self.assertEqual(current_candle[7], 1.0)
-        self.assertEqual(current_candle[8], self.dummy_ms)
-        self.assertEqual(current_candle[9], self.dummy_ms)
-        self.assertTrue(self.candles.ringbuffer.is_empty)
-
-    def test_new_candle_creation(self):
-        self.candles.update(timestamp=self.dummy_ms, side=1.0, price=114.0, size=8.0)
-
-        self.candles.update(
-            timestamp=self.dummy_ms + 50.0, side=0.0, price=115.0, size=9.0
-        )
-
-        self.candles.update(
-            timestamp=self.dummy_ms + 95.0, side=0.0, price=117.0, size=8.0
-        )
-
-        created_candle = self.candles[0]
-        self.assertEqual(created_candle[0], 114.0)
-        self.assertEqual(created_candle[1], 117.0)
-        self.assertEqual(created_candle[2], 114.0)
-        self.assertEqual(created_candle[3], 117.0)
-        self.assertEqual(created_candle[4], 17.0)
-        self.assertEqual(created_candle[5], 8.0)
-        self.assertEqual(created_candle[7], 3.0)
-        self.assertEqual(created_candle[8], self.dummy_ms)
-        self.assertEqual(created_candle[9], self.dummy_ms + 95.0)
-        self.assertFalse(self.candles.ringbuffer.is_empty)
+@pytest.mark.parametrize("case", TICK_SCENARIOS, ids=lambda case: case.name)
+@pytest.mark.parametrize("store_trades", [False, True])
+@pytest.mark.parametrize("replay", [False, True], ids=["stream", "replay"])
+def test_tick_scenarios(case: Scenario[int], store_trades: bool, replay: bool) -> None:
+    candles = TickCandles(case.limit, max(1, len(case.closed)), store_trades)
+    if replay:
+        if case.trades:
+            candles.initialize(list(case.trades))
+        else:
+            with pytest.raises(ValueError, match="empty"):
+                candles.initialize([])
+    else:
+        for record in case.trades:
+            candles.process_trade(record)
+    assert_scenario(candles, case, store_trades)
 
 
-if __name__ == "__main__":
-    unittest.main()
+@pytest.mark.parametrize("limit", [0, -1])
+def test_invalid_tick_limit(limit: int) -> None:
+    with pytest.raises(ValueError, match="ticks_per_bucket"):
+        TickCandles(limit)

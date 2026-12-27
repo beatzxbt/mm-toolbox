@@ -1,30 +1,52 @@
+"""Exponential moving average (EMA) weight calculations.
+
+Provides ``ema_weights`` for generating normalized or raw EMA-like
+weight arrays over a fixed window.
+"""
+
+from math import isfinite
+
 import numpy as np
-from numba import njit
-from numba.types import float64
-from typing import Optional
+from numpy.typing import NDArray
 
 
-@njit(error_model="numpy", fastmath=True)
-def ema_weights(window: int, alpha: Optional[float] = None) -> np.ndarray[float]:
+def ema_weights(
+    window: int, alpha: float | None = None, normalized: bool = True
+) -> NDArray[np.float64]:
+    """Return EMA-like weights of length ``window``.
+
+    Args:
+        window: Number of weights to generate. Must be > 1.
+        alpha: Smoothing factor. Defaults to ``2/(window+1)`` when ``None``.
+        normalized: Whether to normalize weights so they sum to 1.
+
+    Returns:
+        Array of EMA weights in chronological order (oldest to newest).
+
+    Raises:
+        ValueError: If ``window`` is <= 1 or ``alpha`` is outside [0, 1].
     """
-    Calculate EMA (Exponential Moving Average)-like weights for a given window size.
+    if isinstance(window, bool) or not isinstance(window, int) or window <= 1:
+        raise ValueError(
+            f"Invalid window size; expected integer > 1 but got {window!r}."
+        )
 
-    Parameters
-    ----------
-    window : int
-        The number of periods to use for the EMA calculation.
+    alpha = alpha if alpha is not None else 2.0 / float(window + 1)
+    if (
+        isinstance(alpha, bool)
+        or not isinstance(alpha, (int, float))
+        or not isfinite(alpha)
+        or not 0.0 <= alpha <= 1.0
+    ):
+        raise ValueError("alpha must be finite and in [0, 1]")
 
-    alpha : float, optional
-        The decay factor for the EMA calculation. If not provided, it is calculated as 3 / (window + 1).
+    if normalized and alpha == 0.0:
+        # This is the finite limit of the normalized geometric weights as
+        # alpha approaches zero: every position has equal weight.
+        return np.full(window, 1.0 / window, dtype=np.float64)
 
-    Returns
-    -------
-    np.ndarray
-        An array of normalized EMA-like weights from lowest -> highest.
-    """
-    assert window > 1, "Number of weights generated cannot be <1."
-    alpha = alpha if alpha is not None else 3.0 / float(window + 1)
-    weights = np.array(
-        [alpha * (1.0 - alpha) ** i for i in range(window - 1, -1, -1)], dtype=float64
-    )
+    exponents = np.arange(window - 1, -1, -1, dtype=np.float64)
+    weights = alpha * np.power(1.0 - alpha, exponents)
+    if normalized:
+        return weights / weights.sum()
     return weights

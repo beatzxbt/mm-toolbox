@@ -1,5 +1,17 @@
 # Own
 .idea
+.claude
+.cursor
+.DS_Store
+.ipc/
+.shm/
+AGENTS.md
+CLAUDE.md
+
+# Local wheel build artifacts
+.cibw-cache/
+.python-pkgs/
+wheelhouse/
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
@@ -28,6 +40,7 @@ share/python-wheels/
 .installed.cfg
 *.egg
 MANIFEST
+*.bak
 
 # PyInstaller
 #  Usually these files are written by a python script from a template
@@ -53,6 +66,7 @@ coverage.xml
 .hypothesis/
 .pytest_cache/
 cover/
+tests/orderbook/advanced/c/test_runner
 
 # Translations
 *.mo
