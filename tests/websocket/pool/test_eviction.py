@@ -141,6 +141,8 @@ class TestWsPoolEvictionLogic:
         """Given a real 2-connection pool with evict_interval_s=1, the slower connection is evicted and replaced while the faster survives."""
         async with basic_server:
             config = connection_config_factory(basic_server, auto_reconnect=True)
+            # Keep background pings from overwriting mocked latencies before the 1s eviction tick.
+            config.latency_ping_interval_ms = 60_000
             pool_config = WsPoolConfig(num_connections=2, evict_interval_s=1)
             pool = await WsPool.new(
                 config, on_message=noop_message_handler, pool_config=pool_config
