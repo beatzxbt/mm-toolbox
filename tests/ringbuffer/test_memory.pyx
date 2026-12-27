@@ -7,8 +7,9 @@ and copy_from_ring with comprehensive edge cases and boundary values.
 from __future__ import annotations
 
 from libc.stdint cimport uint64_t as u64
-from libc.stdlib cimport malloc, free
+from libc.stdlib cimport calloc, free
 
+from mm_toolbox.ringbuffer.bytes cimport BytesRingBuffer, BytesRingBufferFast
 from mm_toolbox.ringbuffer.shm.memory cimport (
     align_up,
     pow2_at_least,
@@ -106,13 +107,21 @@ cpdef void test_pow2_at_least_just_above_power_of_two():
     assert pow2_at_least(17) == 32
 
 
+cpdef void test_pow2_at_least_overflow_returns_zero():
+    """Given v > 2^63, When computing pow2_at_least, Then returns 0 instead of wrapping."""
+    cdef u64 max_pow2 = (<u64>1) << 63
+    assert pow2_at_least(max_pow2) == max_pow2
+    assert pow2_at_least(max_pow2 + 1) == 0
+    assert pow2_at_least(<u64>-1) == 0
+
+
 # =============================================================================
 # LAYER 2: Composite Components - write_u64_le and read_u64_le
 # =============================================================================
 
 cpdef void test_write_read_u64_le_basic():
     """Given aligned position, When writing and reading u64, Then value matches."""
-    cdef unsigned char* buf = <unsigned char*>malloc(64)
+    cdef unsigned char* buf = <unsigned char*>calloc(64, 1)
     assert buf != NULL
     try:
         write_u64_le(buf, 0, 63, 0x0102030405060708)
@@ -123,7 +132,7 @@ cpdef void test_write_read_u64_le_basic():
 
 cpdef void test_write_read_u64_le_different_values():
     """Given various u64 values, When written and read back, Then values match."""
-    cdef unsigned char* buf = <unsigned char*>malloc(64)
+    cdef unsigned char* buf = <unsigned char*>calloc(64, 1)
     assert buf != NULL
     try:
         # Zero
@@ -146,7 +155,7 @@ cpdef void test_write_read_u64_le_different_values():
 
 cpdef void test_write_read_u64_le_wraparound():
     """Given position near end of buffer, When writing 8 bytes, Then wrap-around path used and value matches."""
-    cdef unsigned char* buf = <unsigned char*>malloc(16)
+    cdef unsigned char* buf = <unsigned char*>calloc(16, 1)
     assert buf != NULL
     try:
         # Position 12 in a 16-byte buffer: 12+8=20 > 16, so wrap path is used
@@ -158,7 +167,7 @@ cpdef void test_write_read_u64_le_wraparound():
 
 cpdef void test_write_read_u64_le_boundary_capacity_minus_8():
     """Given position at capacity-8, When writing 8 bytes, Then fast path used and value matches."""
-    cdef unsigned char* buf = <unsigned char*>malloc(32)
+    cdef unsigned char* buf = <unsigned char*>calloc(32, 1)
     assert buf != NULL
     try:
         # Position 24 in a 32-byte buffer: 24+8=32 <= 32, so fast path is used
@@ -170,7 +179,7 @@ cpdef void test_write_read_u64_le_boundary_capacity_minus_8():
 
 cpdef void test_write_read_u64_le_multiple_wrap_positions():
     """Given various wrap positions, When writing and reading, Then all values match."""
-    cdef unsigned char* buf = <unsigned char*>malloc(16)
+    cdef unsigned char* buf = <unsigned char*>calloc(16, 1)
     assert buf != NULL
     try:
         # Test wrap at different offsets
@@ -192,8 +201,8 @@ cpdef void test_write_read_u64_le_multiple_wrap_positions():
 
 cpdef void test_copy_into_ring_no_wrap():
     """Given n < endspace, When copying into ring, Then single memcpy used and data intact."""
-    cdef unsigned char* ring = <unsigned char*>malloc(32)
-    cdef unsigned char* src = <unsigned char*>malloc(10)
+    cdef unsigned char* ring = <unsigned char*>calloc(32, 1)
+    cdef unsigned char* src = <unsigned char*>calloc(10, 1)
     assert ring != NULL
     assert src != NULL
     try:
@@ -214,8 +223,8 @@ cpdef void test_copy_into_ring_no_wrap():
 
 cpdef void test_copy_into_ring_exact_endspace():
     """Given n == endspace, When copying into ring, Then single memcpy used and data intact."""
-    cdef unsigned char* ring = <unsigned char*>malloc(32)
-    cdef unsigned char* src = <unsigned char*>malloc(8)
+    cdef unsigned char* ring = <unsigned char*>calloc(32, 1)
+    cdef unsigned char* src = <unsigned char*>calloc(8, 1)
     assert ring != NULL
     assert src != NULL
     try:
@@ -234,8 +243,8 @@ cpdef void test_copy_into_ring_exact_endspace():
 
 cpdef void test_copy_into_ring_wrap():
     """Given n > endspace, When copying into ring, Then wrap-around used and data intact."""
-    cdef unsigned char* ring = <unsigned char*>malloc(16)
-    cdef unsigned char* src = <unsigned char*>malloc(10)
+    cdef unsigned char* ring = <unsigned char*>calloc(16, 1)
+    cdef unsigned char* src = <unsigned char*>calloc(10, 1)
     assert ring != NULL
     assert src != NULL
     try:
@@ -258,8 +267,8 @@ cpdef void test_copy_into_ring_wrap():
 
 cpdef void test_copy_into_ring_zero():
     """Given n=0, When copying into ring, Then no change."""
-    cdef unsigned char* ring = <unsigned char*>malloc(16)
-    cdef unsigned char* src = <unsigned char*>malloc(4)
+    cdef unsigned char* ring = <unsigned char*>calloc(16, 1)
+    cdef unsigned char* src = <unsigned char*>calloc(4, 1)
     assert ring != NULL
     assert src != NULL
     try:
@@ -279,8 +288,8 @@ cpdef void test_copy_into_ring_zero():
 
 cpdef void test_copy_from_ring_no_wrap():
     """Given n < endspace, When copying from ring, Then single memcpy used and data matches."""
-    cdef unsigned char* ring = <unsigned char*>malloc(32)
-    cdef unsigned char* dst = <unsigned char*>malloc(10)
+    cdef unsigned char* ring = <unsigned char*>calloc(32, 1)
+    cdef unsigned char* dst = <unsigned char*>calloc(10, 1)
     assert ring != NULL
     assert dst != NULL
     try:
@@ -299,8 +308,8 @@ cpdef void test_copy_from_ring_no_wrap():
 
 cpdef void test_copy_from_ring_exact_endspace():
     """Given n == endspace, When copying from ring, Then single memcpy used and data matches."""
-    cdef unsigned char* ring = <unsigned char*>malloc(32)
-    cdef unsigned char* dst = <unsigned char*>malloc(8)
+    cdef unsigned char* ring = <unsigned char*>calloc(32, 1)
+    cdef unsigned char* dst = <unsigned char*>calloc(8, 1)
     assert ring != NULL
     assert dst != NULL
     try:
@@ -319,8 +328,8 @@ cpdef void test_copy_from_ring_exact_endspace():
 
 cpdef void test_copy_from_ring_wrap():
     """Given n > endspace, When copying from ring, Then wrap-around used and data matches."""
-    cdef unsigned char* ring = <unsigned char*>malloc(16)
-    cdef unsigned char* dst = <unsigned char*>malloc(10)
+    cdef unsigned char* ring = <unsigned char*>calloc(16, 1)
+    cdef unsigned char* dst = <unsigned char*>calloc(10, 1)
     assert ring != NULL
     assert dst != NULL
     try:
@@ -343,8 +352,8 @@ cpdef void test_copy_from_ring_wrap():
 
 cpdef void test_copy_from_ring_zero():
     """Given n=0, When copying from ring, Then destination unchanged."""
-    cdef unsigned char* ring = <unsigned char*>malloc(16)
-    cdef unsigned char* dst = <unsigned char*>malloc(4)
+    cdef unsigned char* ring = <unsigned char*>calloc(16, 1)
+    cdef unsigned char* dst = <unsigned char*>calloc(4, 1)
     assert ring != NULL
     assert dst != NULL
     try:
@@ -363,9 +372,9 @@ cpdef void test_copy_from_ring_zero():
 
 cpdef void test_copy_roundtrip():
     """Given data copied into ring, When copied back out, Then data matches original."""
-    cdef unsigned char* ring = <unsigned char*>malloc(32)
-    cdef unsigned char* src = <unsigned char*>malloc(20)
-    cdef unsigned char* dst = <unsigned char*>malloc(20)
+    cdef unsigned char* ring = <unsigned char*>calloc(32, 1)
+    cdef unsigned char* src = <unsigned char*>calloc(20, 1)
+    cdef unsigned char* dst = <unsigned char*>calloc(20, 1)
     assert ring != NULL
     assert src != NULL
     assert dst != NULL
@@ -385,3 +394,82 @@ cpdef void test_copy_roundtrip():
         free(ring)
         free(src)
         free(dst)
+
+
+# =============================================================================
+# LAYER 4: Cython-only BytesRingBufferFast / BytesRingBuffer insert_char tests
+# =============================================================================
+
+cpdef void test_fast_insert_char_enforces_unique():
+    """Verify BytesRingBufferFast.insert_char respects only_insert_unique=True."""
+    cdef BytesRingBufferFast rb = BytesRingBufferFast(
+        4, disable_async=True, only_insert_unique=True, expected_item_size=16, buffer_percent=0.0
+    )
+    cdef bytes a = b"alpha"
+    cdef bytes b = b"beta"
+    cdef bytes c = b"gamma"
+    cdef bytes d = b"delta"
+    cdef bytes e = b"epsilon"
+
+    assert rb.insert_char(<const char*>a, len(a))
+    assert rb.insert_char(<const char*>a, len(a))
+    assert rb.insert_char(<const char*>b, len(b))
+    assert rb.insert_char(<const char*>a, len(a))
+    assert rb.insert_char(NULL, 0)
+    assert rb.insert_char(NULL, 0)
+    assert rb.unwrapped() == [b"alpha", b"beta", b""]
+
+    # Fill to capacity and wrap around so oldest ("alpha") is evicted
+    assert rb.insert_char(<const char*>c, len(c))
+    assert rb.unwrapped() == [b"alpha", b"beta", b"", b"gamma"]
+    assert rb.insert_char(<const char*>d, len(d))
+    assert rb.unwrapped() == [b"beta", b"", b"gamma", b"delta"]
+    # Evicted item can now be re-inserted
+    assert rb.insert_char(<const char*>a, len(a))
+    assert rb.unwrapped() == [b"", b"gamma", b"delta", b"alpha"]
+    # Duplicate is still skipped
+    assert rb.insert_char(<const char*>d, len(d))
+    assert rb.unwrapped() == [b"", b"gamma", b"delta", b"alpha"]
+    # Oversized / negative / NULL with len > 0 raise ValueError
+    try:
+        rb.insert_char(<const char*>e, -1)
+        assert False, "expected ValueError for negative length"
+    except ValueError:
+        pass
+    try:
+        rb.insert_char(NULL, 4)
+        assert False, "expected ValueError for NULL pointer with len > 0"
+    except ValueError:
+        pass
+    try:
+        rb.insert_char(<const char*>b"0123456789abcdefX", 17)
+        assert False, "expected ValueError for oversized item"
+    except ValueError:
+        pass
+    # Buffer remains intact after errors
+    assert rb.unwrapped() == [b"", b"gamma", b"delta", b"alpha"]
+
+
+cpdef void test_bytes_insert_char_enforces_unique():
+    """Verify BytesRingBuffer.insert_char respects only_insert_unique=True and validates inputs."""
+    cdef BytesRingBuffer rb = BytesRingBuffer(
+        4, disable_async=True, only_insert_unique=True
+    )
+    cdef bytes a = b"one"
+    cdef bytes b = b"two"
+    assert rb.insert_char(<const char*>a, len(a))
+    assert rb.insert_char(<const char*>a, len(a))
+    assert rb.insert_char(<const char*>b, len(b))
+    assert rb.insert_char(NULL, 0)
+    assert rb.insert_char(NULL, 0)
+    assert rb.unwrapped() == [b"one", b"two", b""]
+    try:
+        rb.insert_char(NULL, 1)
+        assert False, "expected ValueError for NULL pointer with len > 0"
+    except ValueError:
+        pass
+    try:
+        rb.insert_char(<const char*>a, -1)
+        assert False, "expected ValueError for negative length"
+    except ValueError:
+        pass

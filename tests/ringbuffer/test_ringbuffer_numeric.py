@@ -7,11 +7,17 @@ async functionality, and timestamp tracking.
 
 import asyncio
 import time
+from typing import Any, cast
 
 import numpy as np
 import pytest
 
-from mm_toolbox.ringbuffer.numeric import NumericRingBuffer, resolve_numeric_dtype
+from mm_toolbox.ringbuffer.numeric import (
+    NumericRingBuffer,
+    _contains_u64,
+    _insert_u64,
+    resolve_numeric_dtype,
+)
 
 
 class TestDtypeResolutionFunction:
@@ -201,12 +207,17 @@ class TestNumericRingBufferEdgeCases:
     """Layer 2: Test edge cases and error conditions."""
 
     def test_empty_buffer_errors(self):
-        """Given empty buffer, When consume called, Then raises error."""
+        """Given empty buffer, When consume/peek called, Then raises IndexError."""
         rb = NumericRingBuffer(5, dtype="float64")
 
-        # These should raise errors on empty buffer
-        with pytest.raises((IndexError, ValueError)):
+        with pytest.raises(IndexError):
             rb.consume()
+        with pytest.raises(IndexError):
+            rb.consume_all()
+        with pytest.raises(IndexError):
+            rb.peekleft()
+        with pytest.raises(IndexError):
+            rb.peekright()
 
     def test_single_element_buffer(self):
         """Given capacity=1, When operations performed, Then works correctly."""
@@ -342,3 +353,140 @@ class TestNumericRingBufferTimestamps:
         t2 = rb.latest_consume_time_ns
         assert t2 > 0
         assert t2 >= t1
+
+    def test_latest_consume_time_ns_updated_on_consume_all(self):
+        """Given consume_all, When checking timestamp, Then updated."""
+        rb = NumericRingBuffer(4, dtype="float64")
+        rb.insert_batch(np.array([1.0, 2.0], dtype=np.float64))
+        assert rb.latest_consume_time_ns == 0
+        res = rb.consume_all()
+        np.testing.assert_array_equal(res, np.array([1.0, 2.0], dtype=np.float64))
+        assert rb.latest_consume_time_ns > 0
+        assert rb.latest_consume_time_ns >= rb.latest_insert_time_ns
+
+    def test_insert_u64_updates_latest_insert_time_ns(self):
+        """Given _insert_u64, When checking timestamp, Then updated."""
+        rb: NumericRingBuffer[Any] = NumericRingBuffer(4, dtype=np.uint64)
+        assert rb.latest_insert_time_ns == 0
+        _insert_u64(rb, 42)
+        assert rb.latest_insert_time_ns > 0
+        assert _contains_u64(rb, 42)
+
+
+class TestNumericRingBufferRegressions:
+    """Regression tests for contains(), u64 guards, atomic batch, and async waiters."""
+
+    @pytest.mark.parametrize(
+        "dtype, sample, absent",
+        [
+            (np.float64, 1.5, 2.5),
+            (np.float32, 1.5, 2.5),
+            (np.int64, -42, 99),
+            (np.int32, -42, 99),
+            (np.int16, -42, 99),
+            (np.int8, -42, 99),
+            (np.uint64, 42, 99),
+            (np.uint32, 42, 99),
+            (np.uint16, 42, 99),
+            (np.uint8, 42, 99),
+        ],
+    )
+    def test_contains_all_dtypes_no_mismatch(self, dtype, sample, absent):
+        """contains() and __contains__() work across all supported dtypes without crashing."""
+        rb = NumericRingBuffer(4, dtype=dtype)
+        assert not rb.contains(sample)
+        assert sample not in rb
+
+        rb.insert(sample)
+        # Check Python scalar, numpy scalar, and wraparound
+        assert rb.contains(sample)
+        assert sample in rb
+        assert rb.contains(dtype(sample))
+        assert dtype(sample) in rb
+        assert not rb.contains(absent)
+        assert absent not in rb
+        assert not rb.contains("not-a-number")
+        assert not rb.contains(None)
+
+        # Fill past capacity to exercise wraparound
+        for i in range(1, 6):
+            rb.insert(i)
+        assert rb.contains(5)
+        assert not rb.contains(1)
+
+    def test_contains_boundary_precision_and_overflow(self):
+        """contains() avoids silent wraparound, float truncation, and precision bugs."""
+        rb_u8 = NumericRingBuffer(4, dtype=np.uint8)
+        rb_u8.insert(5)
+        assert rb_u8.contains(5)
+        assert rb_u8.contains(5.0)
+        assert not rb_u8.contains(261)  # 261 & 0xFF == 5 must NOT match
+        assert not rb_u8.contains(-1)
+        assert not rb_u8.contains(5.5)
+        assert not rb_u8.contains(float("inf"))
+        assert not rb_u8.contains(float("nan"))
+        assert not rb_u8.contains(10**30)
+
+        rb_u64 = NumericRingBuffer(4, dtype=np.uint64)
+        max_u64 = (1 << 64) - 1
+        rb_u64.insert(max_u64)
+        assert rb_u64.contains(max_u64)
+        assert not rb_u64.contains(-1)
+        assert not rb_u64.contains(max_u64 + 1)
+
+        rb_f64 = NumericRingBuffer(4, dtype=np.float64)
+        exact_boundary = 1 << 53
+        rb_f64.insert(float(exact_boundary))
+        rb_f64.insert(float("inf"))
+        assert rb_f64.contains(exact_boundary)
+        assert not rb_f64.contains(exact_boundary + 1)
+        assert rb_f64.contains(float("inf"))
+        assert not rb_f64.contains(float("nan"))
+
+        rb_f32 = NumericRingBuffer(4, dtype=np.float32)
+        rb_f32.insert(0.1)
+        assert rb_f32.contains(np.float32(0.1))
+        assert not rb_f32.contains(0.1)  # matches NumPy float32(0.1) != float64(0.1)
+
+    def test_u64_helpers_reject_none_without_segfault(self):
+        """Passing None to _contains_u64 or _insert_u64 raises TypeError, not SIGSEGV."""
+        with pytest.raises(TypeError):
+            _contains_u64(cast(Any, None), 123)
+        with pytest.raises(TypeError):
+            _insert_u64(cast(Any, None), 123)
+
+    def test_insert_batch_is_atomic_on_error(self):
+        """A failing insert_batch leaves existing buffer contents untouched."""
+        rb = NumericRingBuffer(4, dtype=np.int64)
+        rb.insert_batch([10, 20, 30])
+        before = rb.unwrapped().copy()
+
+        with pytest.raises((ValueError, TypeError)):
+            rb.insert_batch(cast(Any, [40, "bad", 50]))
+        np.testing.assert_array_equal(rb.unwrapped(), before)
+        assert len(rb) == 3
+
+        with pytest.raises(ValueError):
+            rb.insert_batch(np.array([[1, 2], [3, 4]], dtype=np.int64))
+        np.testing.assert_array_equal(rb.unwrapped(), before)
+
+        with pytest.raises(TypeError):
+            rb.insert_batch(cast(Any, None))
+        np.testing.assert_array_equal(rb.unwrapped(), before)
+
+    @pytest.mark.asyncio
+    async def test_multi_waiter_aconsume_no_index_error(self):
+        """Multiple concurrent aconsume() waiters never crash with IndexError."""
+        rb = NumericRingBuffer(4, dtype=np.int64, disable_async=False)
+        waiters = [asyncio.create_task(rb.aconsume()) for _ in range(3)]
+        await asyncio.sleep(0.01)
+
+        rb.insert(101)
+        await asyncio.sleep(0.01)
+        rb.insert(102)
+        await asyncio.sleep(0.01)
+        rb.insert(103)
+
+        results = await asyncio.wait_for(asyncio.gather(*waiters), timeout=2.0)
+        assert sorted(int(x) for x in results) == [101, 102, 103]
+        assert rb.is_empty()

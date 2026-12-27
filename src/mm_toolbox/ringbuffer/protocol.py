@@ -94,7 +94,7 @@ class SupportsAsyncConsume(Protocol[T]):
         """Asynchronously remove and return the oldest item."""
         ...
 
-    async def aconsume_iterable(self) -> AsyncIterator[T]:
+    def aconsume_iterable(self) -> AsyncIterator[T]:
         """Asynchronously yield items from the ringbuffer in FIFO order."""
         ...
 
@@ -166,12 +166,12 @@ class RingBufferConsumerProtocol(Protocol[T]):
         """Clear the buffer."""
         ...
 
-    def peekleft(self) -> T:
-        """Return the oldest item without removing it."""
+    def peekleft(self) -> T | None:
+        """Return the oldest item without removing it, or None when empty (SHM)."""
         ...
 
-    def peekright(self) -> T:
-        """Return the newest item without removing it."""
+    def peekright(self) -> T | None:
+        """Return the newest item without removing it, or None when empty (SHM)."""
         ...
 
     def __len__(self) -> int:

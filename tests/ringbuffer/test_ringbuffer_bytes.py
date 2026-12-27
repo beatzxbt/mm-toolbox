@@ -6,7 +6,11 @@ async operations, insert_char/consume_into, timestamps, and edge cases.
 """
 
 import asyncio
+import gc
+import math
+import sys
 import time
+from typing import Any, cast
 
 import pytest
 
@@ -127,8 +131,11 @@ class TestBytesRingBufferSpecialCases:
         """Given large bytes objects, When inserted, Then stored correctly."""
         rb = BytesRingBuffer(3)
 
-        large_bytes = [b"x" * 1000, b"y" * 5000, "large_unicode_" * 100 + "🚀" * 50]
-        large_bytes[2] = large_bytes[2].encode("utf-8")
+        large_bytes: list[bytes] = [
+            b"x" * 1000,
+            b"y" * 5000,
+            ("large_unicode_" * 100 + "🚀" * 50).encode("utf-8"),
+        ]
 
         rb.insert_batch(large_bytes)
         unwrapped = rb.unwrapped()
@@ -439,18 +446,22 @@ class TestBytesRingBufferEdgeCases:
         assert rb.peekleft() == b"new"
 
     def test_type_validation(self):
-        """Given non-bytes objects, When inserted, Then raises TypeError/ValueError."""
+        """Given non-bytes objects, When inserted, Then raises TypeError."""
         rb = BytesRingBuffer(3)
+        any_rb = cast(Any, rb)
 
-        # These should raise errors (bytes only)
-        with pytest.raises((TypeError, ValueError)):
-            rb.insert("string_not_bytes")
+        # These should raise TypeError (bytes only)
+        with pytest.raises(TypeError):
+            any_rb.insert("string_not_bytes")
 
-        with pytest.raises((TypeError, ValueError)):
-            rb.insert(123)
+        with pytest.raises(TypeError):
+            any_rb.insert(123)
 
-        with pytest.raises((TypeError, ValueError)):
-            rb.insert([1, 2, 3])
+        with pytest.raises(TypeError):
+            any_rb.insert([1, 2, 3])
+
+        with pytest.raises(TypeError):
+            any_rb.insert(None)
 
     def test_insert_returns_bool(self):
         """Given item, When inserted, Then returns True."""
@@ -534,3 +545,196 @@ class TestBytesRingBufferFastTimestamps:
         t2 = rb.latest_consume_time_ns
         assert t2 > 0
         assert t2 >= t1
+
+
+class TestBytesRingBufferRegressions:
+    """Comprehensive regression tests for BytesRingBuffer and BytesRingBufferFast."""
+
+    @pytest.mark.parametrize("buffer_type", [BytesRingBuffer, BytesRingBufferFast])
+    def test_only_insert_unique_single_and_batch_and_wraparound(
+        self, buffer_type
+    ) -> None:
+        """Unique mode deduplicates within batches, across existing slots, and across wraparound."""
+        rb = buffer_type(4, disable_async=True, only_insert_unique=True)
+
+        # Duplicate within a single batch on a fresh buffer (C1 regression)
+        rb.insert_batch([b"a", b"a", b"b", b"a", b"c", b"b"])
+        assert rb.unwrapped() == [b"a", b"b", b"c"]
+        assert len(rb) == 3
+        assert rb.peekleft() == b"a"
+        assert rb.peekright() == b"c"
+        assert b"a" in rb and b"b" in rb and b"c" in rb
+        assert b"z" not in rb
+
+        # Duplicate against already-stored items via insert() and insert_batch()
+        rb.insert(b"b")
+        rb.insert_batch([b"a", b"c", b"d", b"d"])
+        assert rb.unwrapped() == [b"a", b"b", b"c", b"d"]
+        assert rb.is_full()
+
+        # Overwrite oldest on wraparound, then re-insert the evicted oldest item
+        rb.insert_batch([b"e", b"a", b"e", b"c"])
+        # b"e" evicts b"a" -> [b, c, d, e]; b"a" is no longer present -> evicts b"b" -> [c, d, e, a];
+        # b"e" and b"c" are present -> skipped!
+        assert rb.unwrapped() == [b"c", b"d", b"e", b"a"]
+        assert rb.peekleft() == b"c"
+        assert rb.peekright() == b"a"
+
+        rb.clear()
+        assert rb.is_empty()
+        with pytest.raises(IndexError):
+            rb.peekleft()
+        with pytest.raises(IndexError):
+            rb.peekright()
+        with pytest.raises(IndexError):
+            rb.consume_all()
+
+    @pytest.mark.parametrize("buffer_type", [BytesRingBuffer, BytesRingBufferFast])
+    @pytest.mark.parametrize("only_unique", [False, True])
+    def test_insert_batch_atomic_on_invalid_type(
+        self, buffer_type, only_unique: bool
+    ) -> None:
+        """Non-bytes or None inside insert_batch raises without mutating live slots."""
+        rb = buffer_type(4, disable_async=True, only_insert_unique=only_unique)
+        rb.insert_batch([b"keep1", b"keep2"])
+        any_rb = cast(Any, rb)
+
+        for bad_batch in ([b"new1", None], [b"new1", "str"], [b"new1", 123]):
+            with pytest.raises(TypeError):
+                any_rb.insert_batch(bad_batch)
+            assert rb.unwrapped() == [b"keep1", b"keep2"]
+            assert len(rb) == 2
+
+    @pytest.mark.parametrize("only_unique", [False, True])
+    def test_fast_insert_batch_atomic_on_oversize(self, only_unique: bool) -> None:
+        """Oversized item mid-batch never corrupts live slots or state in Fast buffer."""
+        rb = BytesRingBufferFast(
+            4,
+            disable_async=True,
+            only_insert_unique=only_unique,
+            expected_item_size=4,
+            buffer_percent=0.0,
+        )
+        rb.insert_batch([b"live", b"slot", b"data", b"safe"])
+
+        with pytest.raises(ValueError, match="exceeds slot size"):
+            rb.insert_batch([b"ok1", b"ok2", b"TOOLONG"])
+
+        assert rb.unwrapped() == [b"live", b"slot", b"data", b"safe"]
+        assert len(rb) == 4
+        assert rb.peekleft() == b"live"
+        assert rb.peekright() == b"safe"
+
+    @pytest.mark.parametrize("buffer_type", [BytesRingBuffer, BytesRingBufferFast])
+    def test_none_rejected_on_all_methods(self, buffer_type) -> None:
+        """None is rejected with TypeError across all bytes/list/bytearray parameters."""
+        rb = buffer_type(4, disable_async=True)
+        any_rb = cast(Any, rb)
+
+        with pytest.raises(TypeError):
+            any_rb.insert(None)
+        with pytest.raises(TypeError):
+            any_rb.insert_batch(None)
+        with pytest.raises(TypeError):
+            any_rb.contains(None)
+        with pytest.raises(TypeError):
+            _ = None in any_rb
+        with pytest.raises(TypeError):
+            any_rb.consume_into(None)
+        with pytest.raises(TypeError):
+            any_rb.consume_all_into(None)
+
+        rb.insert(b"hello")
+        with pytest.raises(TypeError):
+            any_rb.consume_all_into([None])
+        assert rb.unwrapped() == [b"hello"]
+
+    @pytest.mark.parametrize("buffer_type", [BytesRingBuffer, BytesRingBufferFast])
+    def test_consume_all_into_atomic_on_undersized_or_bad_buffer(
+        self, buffer_type
+    ) -> None:
+        """If any target buffer is too small, earlier buffers and ring remain untouched."""
+        rb = buffer_type(4, disable_async=True)
+        rb.insert_batch([b"hello", b"world"])
+
+        buf0 = bytearray(b"0123456789")
+        buf1 = bytearray(b"abc")
+        with pytest.raises(ValueError, match="too small"):
+            rb.consume_all_into([buf0, buf1])
+        assert buf0 == b"0123456789"
+        assert buf1 == b"abc"
+        assert rb.unwrapped() == [b"hello", b"world"]
+
+        buf0_b = bytearray(b"0123456789")
+        with pytest.raises(TypeError):
+            cast(Any, rb).consume_all_into([buf0_b, None])
+        assert buf0_b == b"0123456789"
+        assert rb.unwrapped() == [b"hello", b"world"]
+
+    @pytest.mark.parametrize("buffer_type", [BytesRingBuffer, BytesRingBufferFast])
+    def test_consume_all_updates_latest_consume_time_ns(self, buffer_type) -> None:
+        """consume_all() updates latest_consume_time_ns on both bytes ringbuffers."""
+        rb = buffer_type(4, disable_async=True)
+        rb.insert_batch([b"a", b"b"])
+        assert rb.latest_consume_time_ns == 0
+        assert rb.consume_all() == [b"a", b"b"]
+        assert rb.latest_consume_time_ns > 0
+        assert rb.latest_consume_time_ns >= rb.latest_insert_time_ns
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("buffer_type", [BytesRingBuffer, BytesRingBufferFast])
+    async def test_multi_waiter_aconsume_no_index_error(self, buffer_type) -> None:
+        """Multiple concurrent aconsume() waiters never fail with IndexError."""
+        rb = buffer_type(4, disable_async=False)
+        waiters = [asyncio.create_task(rb.aconsume()) for _ in range(3)]
+        await asyncio.sleep(0.01)
+
+        rb.insert(b"m1")
+        await asyncio.sleep(0.01)
+        rb.insert(b"m2")
+        await asyncio.sleep(0.01)
+        rb.insert(b"m3")
+
+        results = await asyncio.wait_for(asyncio.gather(*waiters), timeout=2.0)
+        assert sorted(results) == [b"m1", b"m2", b"m3"]
+        assert rb.is_empty()
+
+    def test_fast_init_validation_bounds_and_non_finite(self) -> None:
+        """BytesRingBufferFast rejects negative/non-finite/overflowing slot parameters."""
+        for bad_pct in (-1.0, math.nan, math.inf, -math.inf, 1e300, 1e20):
+            with pytest.raises(ValueError):
+                BytesRingBufferFast(4, expected_item_size=128, buffer_percent=bad_pct)
+        for bad_item_size in (0, -10):
+            with pytest.raises(ValueError):
+                BytesRingBufferFast(4, expected_item_size=bad_item_size)
+
+    def test_bytes_ringbuffer_releases_references_on_consume_and_clear(self) -> None:
+        """BytesRingBuffer drops references to consumed and cleared bytes objects."""
+        rb = BytesRingBuffer(4, disable_async=True)
+        p1 = bytes(bytearray(b"unique_payload_one_" * 20))
+        p2 = bytes(bytearray(b"unique_payload_two_" * 20))
+        p3 = bytes(bytearray(b"unique_payload_three_" * 20))
+
+        base_rc1 = sys.getrefcount(p1)
+        base_rc2 = sys.getrefcount(p2)
+        base_rc3 = sys.getrefcount(p3)
+
+        rb.insert_batch([p1, p2, p3])
+        assert sys.getrefcount(p1) == base_rc1 + 1
+        assert sys.getrefcount(p2) == base_rc2 + 1
+        assert sys.getrefcount(p3) == base_rc3 + 1
+
+        got = rb.consume()
+        assert got == p1
+        del got
+        gc.collect()
+        assert sys.getrefcount(p1) == base_rc1
+
+        dst = bytearray(len(p2))
+        assert rb.consume_into(dst) == len(p2)
+        gc.collect()
+        assert sys.getrefcount(p2) == base_rc2
+
+        rb.clear()
+        gc.collect()
+        assert sys.getrefcount(p3) == base_rc3

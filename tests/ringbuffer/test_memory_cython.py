@@ -7,8 +7,10 @@ executed via the compiled Cython test module.
 
 from __future__ import annotations
 
+import importlib
 import os
 import sys
+from typing import Any
 
 import pytest
 
@@ -17,8 +19,9 @@ test_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if test_dir not in sys.path:
     sys.path.insert(0, test_dir)
 
+_native: Any
 try:
-    import cython_test_memory as _native
+    _native = importlib.import_module("cython_test_memory")
 except ImportError as e:
     pytest.skip(f"Native Cython test module not built: {e}", allow_module_level=True)
 
@@ -82,6 +85,10 @@ class TestPow2AtLeast:
     def test_pow2_at_least_just_above_power_of_two(self):
         """Given v just above a power of two, Then result is next power of two."""
         _native.test_pow2_at_least_just_above_power_of_two()
+
+    def test_pow2_at_least_overflow_returns_zero(self):
+        """Given v > 2^63, Then pow2_at_least returns 0 instead of wrapping."""
+        _native.test_pow2_at_least_overflow_returns_zero()
 
 
 # =============================================================================
@@ -164,3 +171,15 @@ class TestCopyRoundtrip:
     def test_copy_roundtrip(self):
         """Given data copied into ring, When copied back out, Then data matches."""
         _native.test_copy_roundtrip()
+
+
+class TestBytesInsertCharNative:
+    """Layer 4 Cython-only insert_char regression tests."""
+
+    def test_fast_insert_char_enforces_unique(self):
+        """Given only_insert_unique=True, When insert_char called, Then deduplicates."""
+        _native.test_fast_insert_char_enforces_unique()
+
+    def test_bytes_insert_char_enforces_unique(self):
+        """Given only_insert_unique=True on BytesRingBuffer, When insert_char called, Then deduplicates."""
+        _native.test_bytes_insert_char_enforces_unique()

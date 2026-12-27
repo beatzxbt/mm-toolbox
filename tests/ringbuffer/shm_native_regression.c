@@ -81,7 +81,27 @@ static void deterministic(void) {
     /* Invalid headers and near-wrap positions never allocate/copy or regress. */
     shm_write_u64_le(data, header.read_pos, 63, UINT64_MAX);
     assert(!shm_consumer_peek_available(&consumer, &length, &read));
+    assert(shm_consumer_peek_status(&consumer, &length, &read) == SHM_PEEK_EMPTY);
     assert(shm_message_count(&consumer) == 0);
+    /* Stationary corrupt write_pos - read_pos > capacity returns 0 immediately. */
+    header.read_pos = 0;
+    header.write_pos = 128;
+    assert(!shm_snapshot_begin(&consumer, &read, &length));
+    assert(shm_message_count(&consumer) == 0);
+    assert(!shm_is_full(&header, 64));
+    assert(shm_consumer_peek_status(&consumer, &length, &read) == SHM_PEEK_EMPTY);
+    /* shm_consumer_clear empties a valid non-empty ring and updates timestamp. */
+    memset(&header, 0, sizeof header);
+    memset(words, 0, sizeof words);
+    producer.cached_read = producer.cached_write = 0;
+    assert(shm_producer_insert(&producer, original, 8, &dropped));
+    assert(shm_producer_insert(&producer, original, 8, &dropped));
+    assert(shm_message_count(&consumer) == 2);
+    shm_consumer_clear(&consumer);
+    assert(shm_message_count(&consumer) == 0);
+    assert(header.read_pos == header.write_pos);
+    assert(header.latest_consume_time_ns > 0);
+
     header.read_pos = header.write_pos = UINT64_MAX - 7;
     producer.cached_write = header.write_pos;
     assert(!shm_producer_insert(&producer, original, 1, &dropped));
@@ -151,6 +171,112 @@ static void stress(void) {
            (unsigned long long)state.consumed, (unsigned long long)state.header.dropped_count);
 }
 
+#define OVERWRITE_MESSAGES 150000
+struct overwrite_state {
+    ShmHeader header;
+    uint64_t words[32]; /* 256-byte ring */
+    uint64_t observations;
+    int done;
+};
+
+static void* overwrite_writer(void* value) {
+    struct overwrite_state* state = value;
+    ShmProducerContext producer = {
+        &state->header, (unsigned char*)state->words, 256, 255,
+        state->header.read_pos, state->header.write_pos
+    };
+    unsigned char payload[24];
+    uint64_t dropped;
+    /* 24-byte payload => 32-byte span; in 256-byte ring at least 7 records
+     * remain published at every instant once pre-filled. */
+    for (uint64_t i = 5; i <= OVERWRITE_MESSAGES; i++) {
+        memcpy(payload, &i, 8);
+        memset(payload + 8, (int)(i % 251), 16);
+        assert(shm_producer_insert(&producer, payload, sizeof payload, &dropped));
+    }
+    __atomic_store_n(&state->done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static void* overwrite_observer(void* value) {
+    struct overwrite_state* state = value;
+    ShmConsumerContext consumer = {
+        &state->header, (unsigned char*)state->words, 256, 255, 64
+    };
+    uint64_t r, w, length, read_pos;
+    while (!__atomic_load_n(&state->done, __ATOMIC_ACQUIRE)) {
+        assert(shm_snapshot_begin(&consumer, &r, &w));
+        assert(r < w && w - r <= 256);
+        uint64_t count = shm_message_count(&consumer);
+        assert(count >= 1 && count <= 8);
+        assert(shm_consumer_peek_available(&consumer, &length, &read_pos));
+        assert(length == 24);
+        (void)shm_is_full(&state->header, 256);
+        state->observations++;
+    }
+    /* Final check after writer stops */
+    assert(shm_message_count(&consumer) == 8);
+    assert(shm_is_full(&state->header, 256));
+    return NULL;
+}
+
+static void* clear_runner(void* value) {
+    struct overwrite_state* state = value;
+    ShmConsumerContext consumer = {
+        &state->header, (unsigned char*)state->words, 256, 255, 64
+    };
+    while (!__atomic_load_n(&state->done, __ATOMIC_ACQUIRE)) {
+        shm_consumer_clear(&consumer);
+        uint64_t r, w;
+        assert(shm_snapshot_begin(&consumer, &r, &w));
+        assert(r <= w && w - r <= 256 && ((r | w) & 7) == 0);
+        state->observations++;
+    }
+    shm_consumer_clear(&consumer);
+    assert(shm_message_count(&consumer) == 0);
+    return NULL;
+}
+
+static void never_empty_overwrite_stress(void) {
+    struct overwrite_state state = {0};
+    ShmProducerContext init_prod = {
+        &state.header, (unsigned char*)state.words, 256, 255, 0, 0
+    };
+    unsigned char payload[24];
+    uint64_t dropped;
+    /* Pre-fill 4 records so ring is never empty once concurrent threads start. */
+    for (uint64_t i = 1; i <= 4; i++) {
+        memcpy(payload, &i, 8);
+        memset(payload + 8, (int)(i % 251), 16);
+        assert(shm_producer_insert(&init_prod, payload, sizeof payload, &dropped));
+    }
+    pthread_t prod_t, obs_t;
+    assert(!pthread_create(&prod_t, NULL, overwrite_writer, &state));
+    assert(!pthread_create(&obs_t, NULL, overwrite_observer, &state));
+    assert(!pthread_join(prod_t, NULL));
+    assert(!pthread_join(obs_t, NULL));
+    assert(state.observations > 0);
+
+    /* Concurrent shm_consumer_clear under continuous overwrite. */
+    struct overwrite_state clear_state = {0};
+    ShmProducerContext clear_init = {
+        &clear_state.header, (unsigned char*)clear_state.words, 256, 255, 0, 0
+    };
+    for (uint64_t i = 1; i <= 4; i++) {
+        memcpy(payload, &i, 8);
+        memset(payload + 8, (int)(i % 251), 16);
+        assert(shm_producer_insert(&clear_init, payload, sizeof payload, &dropped));
+    }
+    assert(!pthread_create(&prod_t, NULL, overwrite_writer, &clear_state));
+    assert(!pthread_create(&obs_t, NULL, clear_runner, &clear_state));
+    assert(!pthread_join(prod_t, NULL));
+    assert(!pthread_join(obs_t, NULL));
+    assert(clear_state.observations > 0);
+    printf("never-empty overwrite invariants passed: obs=%llu clears=%llu\n",
+           (unsigned long long)state.observations,
+           (unsigned long long)clear_state.observations);
+}
+
 static uint64_t monotonic_ns(void) {
     struct timespec ts;
     assert(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
@@ -184,6 +310,6 @@ static void benchmark(void) {
 
 int main(int argc, char** argv) {
     if (argc > 1 && !strcmp(argv[1], "benchmark")) benchmark();
-    else { deterministic(); stress(); }
+    else { deterministic(); stress(); never_empty_overwrite_stress(); }
     return 0;
 }

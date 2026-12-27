@@ -109,6 +109,8 @@ cdef class GenericRingBuffer:
         Returns:
             True if the batch insert succeeded.
         """
+        if items is None:
+            raise TypeError("Argument 'items' has incorrect type (expected list, got NoneType)")
         cdef: 
             u64     i, n = len(items)
             u64     old_size = self._size
@@ -173,10 +175,10 @@ cdef class GenericRingBuffer:
             try:
                 # Safeguard against objects which dont return
                 # a bool when compared to another object.
-                if eq_result := bool(item_at_idx == item): 
+                if eq_result := bool(item_at_idx == item):
                     return eq_result
             except Exception:
-                break
+                pass
 
             idx = (idx - 1) & self._mask
             remaining -= 1
@@ -197,13 +199,15 @@ cdef class GenericRingBuffer:
             u64     mask = self._mask
             u64     new_tail = (tail + 1) & mask
             list    buf = self._buffer
+            object  item = buf[tail]
 
+        buf[tail] = None
         self._tail = new_tail
         self._size -= 1
         if not self._disable_async and self.is_empty():
             self._buffer_not_empty_event.clear()
         self._latest_consume_time_ns = <u64>time_monotonic_ns()
-        return buf[tail]
+        return item
 
     cpdef list consume_all(self):
         """Remove and return all elements from the buffer.
@@ -217,6 +221,7 @@ cdef class GenericRingBuffer:
         self.__enforce_ringbuffer_not_empty()
         cdef list result = self.unwrapped()
         self.clear()
+        self._latest_consume_time_ns = <u64>time_monotonic_ns()
         return result
 
     def consume_iterable(self) -> Iterator[object]:
@@ -238,9 +243,8 @@ cdef class GenericRingBuffer:
             RuntimeError: If async operations are disabled.
         """
         self.__enforce_async_not_disabled()
-        if self._size > 0:
-            return self.consume()
-        await self._buffer_not_empty_event.wait()
+        while self._size == 0:
+            await self._buffer_not_empty_event.wait()
         return self.consume()
 
     async def aconsume_iterable(self) -> AsyncIterator[object]:
@@ -264,20 +268,28 @@ cdef class GenericRingBuffer:
 
         Returns:
             The newest object in the buffer.
+
+        Raises:
+            IndexError: If the buffer is empty.
         """
+        self.__enforce_ringbuffer_not_empty()
         cdef:
-            u64     head = self._head   
+            u64     head = self._head
             u64     mask = self._mask
             list    buf = self._buffer
 
         return buf[(head - 1) & mask]
-    
+
     cpdef object peekleft(self):
         """Return the first element from the buffer without removing it.
 
         Returns:
             The oldest object in the buffer.
+
+        Raises:
+            IndexError: If the buffer is empty.
         """
+        self.__enforce_ringbuffer_not_empty()
         cdef:
             u64     tail = self._tail
             list    buf = self._buffer
@@ -289,6 +301,13 @@ cdef class GenericRingBuffer:
 
         All elements are discarded and the buffer is empty after this call.
         """
+        cdef:
+            u64 i
+            u64 tail = self._tail
+            u64 mask = self._mask
+            list buf = self._buffer
+        for i in range(self._size):
+            buf[(tail + i) & mask] = None
         self._tail = 0
         self._head = 0
         self._size = 0

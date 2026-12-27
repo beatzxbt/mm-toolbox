@@ -56,8 +56,8 @@ cdef class BytesRingBufferFast:
     cpdef list unwrapped(self)
     cpdef bint insert(self, bytes item)
     cdef bint insert_char(self, const char* item, Py_ssize_t item_len)
-    cpdef int consume_into(self, bytearray dst)
-    cpdef int consume_all_into(self, list buffers)
+    cpdef Py_ssize_t consume_into(self, bytearray dst)
+    cpdef Py_ssize_t consume_all_into(self, list buffers)
     cpdef bint insert_batch(self, list items)
     cpdef bint contains(self, bytes item)
     cpdef bytes consume(self)
@@ -72,6 +72,7 @@ cdef class BytesRingBufferFast:
     cpdef bint is_full(self)
     # def __contains__(self, bytes item)
     # def __len__(self)
-    cdef inline char* _get_slot_ptr(self, u64 idx) nogil
+    cdef inline char* _get_slot_ptr(self, u64 idx) noexcept nogil
     cdef inline bytes _make_bytes(self, u64 idx)
-    cdef inline u64 _next_power_of_2(self, u64 n) nogil
+    cdef inline u64 _next_power_of_2(self, u64 n) noexcept nogil
+    cdef inline bint _contains_raw(self, const char* item_ptr, Py_ssize_t item_len) noexcept nogil

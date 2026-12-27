@@ -11,8 +11,11 @@ import os
 import os as _os
 import random
 import struct
+import subprocess
+import sys
 import threading
 import time
+from multiprocessing.synchronize import Event as MpEvent
 from pathlib import Path
 
 import pytest
@@ -62,7 +65,7 @@ def _mpsc_producer_proc(
 
 
 def _mpsc_consumer_proc(path: str, n: int, q: mp.Queue) -> None:
-    """Consumer helper for multiprocess tests.
+    """Consumer helper for multiprocess tests returning exact messages or digest.
 
     Args:
         path: Filesystem path to the shared memory ringbuffer file.
@@ -74,10 +77,33 @@ def _mpsc_consumer_proc(path: str, n: int, q: mp.Queue) -> None:
         got: list[bytes] = []
         for _ in range(n):
             got.append(cons.consume())
-        checksum = sum(len(x) + (x[0] if x else 0) for x in got)
-        q.put((len(got), checksum))
+        q.put(got)
     finally:
         cons.close()
+
+
+def _mpsc_overwrite_producer_proc(
+    path: str, prod_id: int, ready: MpEvent, stop: MpEvent
+) -> None:
+    """Continuously insert tagged 24-byte payloads (32-byte span) into one MPSC shard."""
+    prod = ShmMpscProducer(path, 512, num_rings=2, create=False)
+    try:
+        seq = 1
+        for _ in range(4):
+            payload = struct.pack(
+                "<QQQ", prod_id, seq, (prod_id << 32) ^ seq ^ 0xA5A5A5A5A5A5A5A5
+            )
+            assert prod.insert(payload)
+            seq += 1
+        ready.set()
+        while not stop.is_set():
+            payload = struct.pack(
+                "<QQQ", prod_id, seq, (prod_id << 32) ^ seq ^ 0xA5A5A5A5A5A5A5A5
+            )
+            assert prod.insert(payload)
+            seq += 1
+    finally:
+        prod.close()
 
 
 class TestMpscSharedBytesRingBuffer:
@@ -196,20 +222,23 @@ class TestMpscSharedBytesRingBuffer:
             prod.close()
 
     def test_insert_overwrites_oldest(self, shm_path: str) -> None:
-        """Given capacity exceeded, When inserted, Then overwrites oldest."""
+        """Given capacity exceeded, When unique payloads inserted, Then oldest overwritten."""
         capacity = 1 << 12
         prod = ShmMpscProducer(
             shm_path, capacity, num_rings=1, create=True, unlink_on_close=True
         )
         cons = ShmMpscConsumer(shm_path)
         try:
-            msg = b"x" * (capacity // 8 - 8)
+            pad = b"x" * (capacity // 8 - 16)
             total = 500
-            for _ in range(total):
+            msgs = [f"{i:08d}".encode() + pad for i in range(total)]
+            for msg in msgs:
                 assert prod.insert(msg)
             drained = cons.consume_all()
             assert len(drained) > 0
-            assert all(m == msg for m in drained)
+            assert prod.dropped_count > 0
+            assert len(drained) + prod.dropped_count == total
+            assert drained == msgs[-len(drained) :]
         finally:
             cons.close()
             prod.close()
@@ -488,14 +517,14 @@ class TestMpscSharedBytesRingBuffer:
                 os.unlink(shm_path)
 
     def test_capacity_bytes_zero_handled(self, shm_path: str) -> None:
-        """Given capacity_bytes=0, When creating producer, Then uses pow2_at_least(1)."""
+        """Given capacity_bytes=0, When creating producer, Then Format 2 clamps per-ring capacity to 8 bytes."""
         prod = ShmMpscProducer(
             shm_path, 0, num_rings=1, create=True, unlink_on_close=False
         )
         try:
+            assert prod.ring_capacity == 8
             prod.close()
-            # Global header (64) + sub header (64) + 1 byte data, aligned stride = 128
-            # total = 64 + 128 = 192
+            # Format 2: global header (64) + align_up(sub-ring header 128 + 8, 64) = 64 + 192 = 256
             assert os.path.getsize(shm_path) == 256
         finally:
             if os.path.exists(shm_path):
@@ -533,8 +562,10 @@ class TestMpscSharedBytesRingBuffer:
     # --- Multi-producer scenarios ---
 
     def test_two_producers_in_threads(self, shm_path: str) -> None:
-        """Given two threads producing via separate instances, Then consumer receives all."""
+        """Given two threads producing via separate instances, Then consumer receives all in per-producer FIFO order."""
         n = 500
+        expected_p1 = [f"p1-{i}".encode() for i in range(n)]
+        expected_p2 = [f"p2-{i}".encode() for i in range(n)]
         prod1 = ShmMpscProducer(
             shm_path, 1 << 18, num_rings=4, create=True, unlink_on_close=False
         )
@@ -543,36 +574,40 @@ class TestMpscSharedBytesRingBuffer:
         received: list[bytes] = []
 
         def p1() -> None:
-            for i in range(n):
-                prod1.insert(f"p1-{i}".encode())
+            for msg in expected_p1:
+                assert prod1.insert(msg)
 
         def p2() -> None:
-            for i in range(n):
-                prod2.insert(f"p2-{i}".encode())
+            for msg in expected_p2:
+                assert prod2.insert(msg)
 
         def c() -> None:
             for _ in range(2 * n):
                 received.append(cons.consume())
 
-        tc = threading.Thread(target=c)
-        tc.start()
-        t1 = threading.Thread(target=p1)
-        t2 = threading.Thread(target=p2)
-        t1.start()
-        t2.start()
-        t1.join(timeout=30)
-        t2.join(timeout=30)
-        tc.join(timeout=30)
-        assert len(received) == 2 * n
-        p1_msgs = [m for m in received if m.startswith(b"p1-")]
-        p2_msgs = [m for m in received if m.startswith(b"p2-")]
-        assert len(p1_msgs) == n
-        assert len(p2_msgs) == n
-        cons.close()
-        prod1.close()
-        prod2.close()
-        if os.path.exists(shm_path):
-            os.unlink(shm_path)
+        try:
+            tc = threading.Thread(target=c)
+            tc.start()
+            t1 = threading.Thread(target=p1)
+            t2 = threading.Thread(target=p2)
+            t1.start()
+            t2.start()
+            t1.join(timeout=30)
+            t2.join(timeout=30)
+            tc.join(timeout=30)
+            assert not t1.is_alive() and not t2.is_alive() and not tc.is_alive()
+            assert prod1.dropped_count == 0
+            assert len(received) == 2 * n
+            p1_msgs = [m for m in received if m.startswith(b"p1-")]
+            p2_msgs = [m for m in received if m.startswith(b"p2-")]
+            assert p1_msgs == expected_p1
+            assert p2_msgs == expected_p2
+        finally:
+            cons.close()
+            prod1.close()
+            prod2.close()
+            if os.path.exists(shm_path):
+                os.unlink(shm_path)
 
     def test_different_message_sizes(self, shm_path: str) -> None:
         """Given different message sizes, When inserted, Then all roundtrip."""
@@ -591,19 +626,22 @@ class TestMpscSharedBytesRingBuffer:
             prod.close()
 
     def test_four_producers_multiprocess(self, shm_path: str) -> None:
-        """Given four producers in separate processes, Then consumer receives all."""
+        """Given four producers in separate processes, Then consumer receives exact payloads in per-producer FIFO order."""
         n_per_prod = 500
         num_prods = 4
         total = n_per_prod * num_prods
         prod_init = ShmMpscProducer(shm_path, 1 << 20, num_rings=4, create=True)
         prod_init.close()
 
+        expected_by_pid = {
+            pid: [f"p{pid}-{i}".encode() for i in range(n_per_prod)]
+            for pid in range(num_prods)
+        }
         procs = []
         for pid in range(num_prods):
-            msgs = [f"p{pid}-{i}".encode() for i in range(n_per_prod)]
             p = mp.Process(
                 target=_mpsc_producer_proc,
-                args=(shm_path, 1 << 20, 4, msgs),
+                args=(shm_path, 1 << 20, 4, expected_by_pid[pid]),
             )
             p.start()
             procs.append(p)
@@ -613,7 +651,13 @@ class TestMpscSharedBytesRingBuffer:
             received: list[bytes] = []
             for _ in range(total):
                 received.append(cons.consume())
+            assert cons.dropped_count == 0
             assert len(received) == total
+            assert len(set(received)) == total
+            for pid in range(num_prods):
+                prefix = f"p{pid}-".encode()
+                per_prod = [m for m in received if m.startswith(prefix)]
+                assert per_prod == expected_by_pid[pid]
         finally:
             cons.close()
 
@@ -625,7 +669,7 @@ class TestMpscSharedBytesRingBuffer:
             os.unlink(shm_path)
 
     def test_eight_producers_stress(self, shm_path: str) -> None:
-        """Given eight producers in separate processes, Then consumer receives all (stress test)."""
+        """Given eight producers in separate processes, Then consumer receives exact unique payloads in per-producer FIFO order."""
         n_per_prod = 1000
         num_prods = 8
         total = n_per_prod * num_prods
@@ -636,11 +680,14 @@ class TestMpscSharedBytesRingBuffer:
             prod_init.close()
 
             rng = random.Random(1337)
+            expected_by_pid: dict[int, list[bytes]] = {}
             for pid in range(num_prods):
                 msgs = [
-                    bytes(rng.randrange(0, 256) for _ in range(rng.randint(1, 128)))
-                    for _ in range(n_per_prod)
+                    struct.pack("<HH", pid, seq)
+                    + bytes(rng.randrange(0, 256) for _ in range(rng.randint(1, 124)))
+                    for seq in range(n_per_prod)
                 ]
+                expected_by_pid[pid] = msgs
                 p = mp.Process(
                     target=_mpsc_producer_proc,
                     args=(shm_path, 1 << 22, 8, msgs),
@@ -649,11 +696,14 @@ class TestMpscSharedBytesRingBuffer:
                 procs.append(p)
 
             cons = ShmMpscConsumer(shm_path, spin_wait=4096)
-            received = 0
+            got_by_pid: dict[int, list[bytes]] = {pid: [] for pid in range(num_prods)}
             for _ in range(total):
-                cons.consume()
-                received += 1
-            assert received == total
+                msg = cons.consume()
+                pid, _ = struct.unpack_from("<HH", msg, 0)
+                got_by_pid[pid].append(msg)
+            assert cons.dropped_count == 0
+            for pid in range(num_prods):
+                assert got_by_pid[pid] == expected_by_pid[pid]
 
             for p in procs:
                 p.join(timeout=60)
@@ -670,41 +720,45 @@ class TestMpscSharedBytesRingBuffer:
     # --- Multi-process scenarios ---
 
     def test_multiprocess_consumer_producers_main(self, shm_path: str) -> None:
-        """Given consumer in separate process, Then receives all messages."""
+        """Given consumer in separate process, Then receives exact messages in FIFO order."""
         n = 1000
+        expected = [str(i).encode() for i in range(n)]
         prod = ShmMpscProducer(shm_path, 1 << 20, num_rings=4, create=True)
         try:
             q: mp.Queue = mp.Queue()
             p = mp.Process(target=_mpsc_consumer_proc, args=(shm_path, n, q))
             p.start()
 
-            for i in range(n):
-                prod.insert(str(i).encode())
+            for msg in expected:
+                assert prod.insert(msg)
 
             p.join(timeout=30)
             assert p.exitcode == 0
-            got_n, checksum = q.get(timeout=2)
-            assert got_n == n
-            assert isinstance(checksum, int) and checksum >= 0
+            assert prod.dropped_count == 0
+            got: list[bytes] = q.get(timeout=5)
+            assert got == expected
         finally:
             prod.close()
             if os.path.exists(shm_path):
                 os.unlink(shm_path)
 
     def test_all_separate_processes(self, shm_path: str) -> None:
-        """Given all producers and consumer in separate processes, Then all messages received."""
+        """Given all producers and consumer in separate processes, Then exact per-producer FIFO order preserved."""
         n_per_prod = 250
         num_prods = 4
         total = n_per_prod * num_prods
         prod_init = ShmMpscProducer(shm_path, 1 << 20, num_rings=4, create=True)
         prod_init.close()
 
+        expected_by_pid = {
+            pid: [f"p{pid}-{i}".encode() for i in range(n_per_prod)]
+            for pid in range(num_prods)
+        }
         procs = []
         for pid in range(num_prods):
-            msgs = [f"p{pid}-{i}".encode() for i in range(n_per_prod)]
             p = mp.Process(
                 target=_mpsc_producer_proc,
-                args=(shm_path, 1 << 20, 4, msgs),
+                args=(shm_path, 1 << 20, 4, expected_by_pid[pid]),
             )
             p.start()
             procs.append(p)
@@ -719,9 +773,13 @@ class TestMpscSharedBytesRingBuffer:
 
         cons_p.join(timeout=30)
         assert cons_p.exitcode == 0
-        got_n, checksum = q.get(timeout=2)
-        assert got_n == total
-        assert isinstance(checksum, int) and checksum >= 0
+        got: list[bytes] = q.get(timeout=5)
+        assert len(got) == total
+        assert len(set(got)) == total
+        for pid in range(num_prods):
+            prefix = f"p{pid}-".encode()
+            per_prod = [m for m in got if m.startswith(prefix)]
+            assert per_prod == expected_by_pid[pid]
 
         if os.path.exists(shm_path):
             os.unlink(shm_path)
@@ -729,15 +787,16 @@ class TestMpscSharedBytesRingBuffer:
     # --- Performance / stress ---
 
     def test_high_throughput_100k(self, shm_path: str) -> None:
-        """Given 100K messages across 4 producers, Then consumer receives all."""
+        """Given 100K messages across 4 producers, Then exact per-producer FIFO order and counts hold."""
         n = 100_000
         num_prods = 4
+        per_prod = n // num_prods
         prod_init = ShmMpscProducer(shm_path, 1 << 22, num_rings=4, create=True)
         prod_init.close()
 
         procs = []
         for pid in range(num_prods):
-            msgs = [f"p{pid}-{i}".encode() for i in range(n // num_prods)]
+            msgs = [struct.pack("<II", pid, seq) for seq in range(per_prod)]
             p = mp.Process(
                 target=_mpsc_producer_proc,
                 args=(shm_path, 1 << 22, 4, msgs),
@@ -747,11 +806,16 @@ class TestMpscSharedBytesRingBuffer:
 
         cons = ShmMpscConsumer(shm_path, spin_wait=4096)
         try:
-            received = 0
+            next_seq = [0] * num_prods
             for _ in range(n):
-                cons.consume()
-                received += 1
-            assert received == n
+                raw = cons.consume()
+                assert len(raw) == 8
+                pid, seq = struct.unpack("<II", raw)
+                assert 0 <= pid < num_prods
+                assert seq == next_seq[pid]
+                next_seq[pid] += 1
+            assert cons.dropped_count == 0
+            assert next_seq == [per_prod] * num_prods
         finally:
             cons.close()
 
@@ -791,7 +855,7 @@ class TestMpscSharedBytesRingBuffer:
             prod.close()
 
     def test_spin_wait_small(self, shm_path: str) -> None:
-        """Given spin_wait=1, When producer/consumer used, Then works correctly."""
+        """Given spin_wait=1 and consumer started first, Then yields and consumes cleanly."""
         prod = ShmMpscProducer(
             shm_path,
             1 << 12,
@@ -801,15 +865,28 @@ class TestMpscSharedBytesRingBuffer:
             unlink_on_close=True,
         )
         cons = ShmMpscConsumer(shm_path, spin_wait=1)
+        got: list[bytes] = []
+        started = threading.Event()
+
+        def waiter() -> None:
+            started.set()
+            got.append(cons.consume())
+
         try:
+            t = threading.Thread(target=waiter)
+            t.start()
+            assert started.wait(timeout=2.0)
+            time.sleep(0.01)
             assert prod.insert(b"small")
-            assert cons.consume() == b"small"
+            t.join(timeout=5.0)
+            assert not t.is_alive()
+            assert got == [b"small"]
         finally:
             cons.close()
             prod.close()
 
     def test_spin_wait_large(self, shm_path: str) -> None:
-        """Given spin_wait=65536, When producer/consumer used, Then works correctly."""
+        """Given spin_wait=65536 and consumer started first, Then spins and consumes cleanly."""
         prod = ShmMpscProducer(
             shm_path,
             1 << 12,
@@ -819,15 +896,28 @@ class TestMpscSharedBytesRingBuffer:
             unlink_on_close=True,
         )
         cons = ShmMpscConsumer(shm_path, spin_wait=65536)
+        got: list[bytes] = []
+        started = threading.Event()
+
+        def waiter() -> None:
+            started.set()
+            got.append(cons.consume())
+
         try:
+            t = threading.Thread(target=waiter)
+            t.start()
+            assert started.wait(timeout=2.0)
+            time.sleep(0.01)
             assert prod.insert(b"large")
-            assert cons.consume() == b"large"
+            t.join(timeout=5.0)
+            assert not t.is_alive()
+            assert got == [b"large"]
         finally:
             cons.close()
             prod.close()
 
     def test_mismatched_spin_wait(self, shm_path: str) -> None:
-        """Given mismatched spin_wait, When producer/consumer used, Then interoperate."""
+        """Given mismatched spin_wait and consumer started first, Then interoperate cleanly."""
         prod = ShmMpscProducer(
             shm_path,
             1 << 12,
@@ -837,9 +927,22 @@ class TestMpscSharedBytesRingBuffer:
             unlink_on_close=True,
         )
         cons = ShmMpscConsumer(shm_path, spin_wait=10000)
+        got: list[bytes] = []
+        started = threading.Event()
+
+        def waiter() -> None:
+            started.set()
+            got.append(cons.consume())
+
         try:
+            t = threading.Thread(target=waiter)
+            t.start()
+            assert started.wait(timeout=2.0)
+            time.sleep(0.01)
             assert prod.insert(b"mismatch")
-            assert cons.consume() == b"mismatch"
+            t.join(timeout=5.0)
+            assert not t.is_alive()
+            assert got == [b"mismatch"]
         finally:
             cons.close()
             prod.close()
@@ -1139,18 +1242,15 @@ class TestMpscMapAttachValidation:
 class TestMpscPerRingCapacity:
     """Layer 2 — MPSC per-ring capacity clamping behaviour."""
 
-    def test_per_ring_capacity_clamped_to_one(self, shm_path: str) -> None:
-        """Given capacity_bytes < num_rings, When creating producer, Then per_ring=1.
-
-        pow2_at_least(0) returns 1, so when capacity_bytes // num_rings is 0
-        the per-ring capacity is clamped to 1 byte.
-        """
+    def test_per_ring_capacity_clamped_to_minimum(self, shm_path: str) -> None:
+        """Given capacity_bytes < num_rings * 8, When creating producer, Then Format 2 clamps per-ring capacity to 8 bytes."""
         prod = ShmMpscProducer(
             shm_path, 1, num_rings=2, create=True, unlink_on_close=False
         )
         try:
+            assert prod.ring_capacity == 8
             prod.close()
-            # global header (64) + 2 * align_up(64 + 1, 64) = 64 + 2*128 = 320
+            # Format 2: global header (64) + 2 * align_up(sub-ring header 128 + 8, 64) = 64 + 2*192 = 448
             assert os.path.getsize(shm_path) == 448
         finally:
             if os.path.exists(shm_path):
@@ -1167,16 +1267,14 @@ class TestMpscConsumerPeekEdgeCases:
         )
         try:
             prod.insert(b"x")
-            # MPSC global header = 64 bytes, sub-ring header = 64 bytes, data starts at 192
+            # Format 2: MPSC global header = 64 bytes, sub-ring header = 128 bytes, data starts at 192
             with open(shm_path, "r+b") as f:
                 f.seek(192)
                 f.write(struct.pack("Q", 0xFFFFFFFFFFFFFFFF))
-            cons = ShmMpscConsumer(shm_path)
-            try:
+            with ShmMpscConsumer(shm_path) as cons:
                 assert cons.peekright() is None
-            finally:
-                cons.close()
         finally:
+            prod.close()
             if os.path.exists(shm_path):
                 os.unlink(shm_path)
 
@@ -1186,16 +1284,14 @@ class TestMpscConsumerPeekEdgeCases:
             shm_path, 1 << 12, num_rings=1, create=True, unlink_on_close=False
         )
         try:
-            prod.insert(b"x")  # actual total = 9 bytes in sub-ring
+            prod.insert(b"x")  # Format 2 padded record span = 16 bytes in sub-ring
             with open(shm_path, "r+b") as f:
                 f.seek(192)
                 f.write(struct.pack("Q", 100))
-            cons = ShmMpscConsumer(shm_path)
-            try:
+            with ShmMpscConsumer(shm_path) as cons:
                 assert cons.peekright() is None
-            finally:
-                cons.close()
         finally:
+            prod.close()
             if os.path.exists(shm_path):
                 os.unlink(shm_path)
 
@@ -1206,13 +1302,11 @@ class TestMpscConsumerPeekEdgeCases:
         )
         try:
             prod.insert(b"x")
-            cons = ShmMpscConsumer(shm_path)
-            try:
+            with ShmMpscConsumer(shm_path) as cons:
                 cons.consume()
                 assert cons.peekleft() is None
-            finally:
-                cons.close()
         finally:
+            prod.close()
             if os.path.exists(shm_path):
                 os.unlink(shm_path)
 
@@ -1223,15 +1317,238 @@ class TestMpscConsumerPeekEdgeCases:
         )
         try:
             prod.insert(b"x")
-            cons = ShmMpscConsumer(shm_path)
-            try:
+            with ShmMpscConsumer(shm_path) as cons:
                 cons.consume()
                 assert cons.peekright() is None
-            finally:
-                cons.close()
         finally:
+            prod.close()
             if os.path.exists(shm_path):
                 os.unlink(shm_path)
+
+
+class TestMpscHardeningRegressions:
+    """Regression tests for MPSC peekright, concurrent overwrite, GIL release, fork safety, symlinks, and bounds."""
+
+    def test_multishard_peekleft_and_peekright_match_unwrapped(
+        self, shm_path: str
+    ) -> None:
+        """Across multiple shards and rotated _next_ring, peekleft==unwrapped()[0] and peekright==unwrapped()[-1]."""
+        with ShmMpscProducer(
+            shm_path, 4096, num_rings=3, create=True, unlink_on_close=True
+        ) as p0:
+            with ShmMpscProducer(shm_path, 4096, num_rings=3, create=False) as p1:
+                with ShmMpscProducer(shm_path, 4096, num_rings=3, create=False) as p2:
+                    with ShmMpscConsumer(shm_path) as cons:
+                        assert p0.insert_batch([b"s0-a", b"s0-b"])
+                        assert p1.insert_batch([b"s1-a", b"s1-b"])
+                        assert p2.insert_batch([b"s2-a", b"s2-b"])
+
+                        snap = cons.unwrapped()
+                        assert len(snap) == 6
+                        assert cons.peekleft() == snap[0]
+                        assert cons.peekright() == snap[-1]
+
+                        # Rotate _next_ring via consume() and re-verify
+                        _ = cons.consume()
+                        snap2 = cons.unwrapped()
+                        assert len(snap2) == 5
+                        assert cons.peekleft() == snap2[0]
+                        assert cons.peekright() == snap2[-1]
+
+                        # Drain shard at the end and verify peekright falls back to prior non-empty shard
+                        _ = cons.consume()
+                        snap3 = cons.unwrapped()
+                        assert cons.peekleft() == snap3[0]
+                        assert cons.peekright() == snap3[-1]
+
+    def test_multiprocess_overwrite_never_empty_and_bounded_consume_all(
+        self, shm_path: str
+    ) -> None:
+        """Multiprocess MPSC concurrent overwrite yields zero false empties and bounded consume_all."""
+        init_prod = ShmMpscProducer(
+            shm_path, 512, num_rings=2, create=True, unlink_on_close=False
+        )
+        init_prod.close()
+
+        ctx = mp.get_context("spawn")
+        ready0 = ctx.Event()
+        ready1 = ctx.Event()
+        stop = ctx.Event()
+        p0 = ctx.Process(
+            target=_mpsc_overwrite_producer_proc, args=(shm_path, 0, ready0, stop)
+        )
+        p1 = ctx.Process(
+            target=_mpsc_overwrite_producer_proc, args=(shm_path, 1, ready1, stop)
+        )
+        p0.start()
+        p1.start()
+        cons = ShmMpscConsumer(shm_path, spin_wait=64)
+        try:
+            assert ready0.wait(timeout=10.0)
+            assert ready1.wait(timeout=10.0)
+
+            def check_record(raw: bytes) -> None:
+                assert len(raw) == 24
+                pid, seq, tag = struct.unpack("<QQQ", raw)
+                assert pid in (0, 1)
+                assert tag == ((pid << 32) ^ seq ^ 0xA5A5A5A5A5A5A5A5)
+
+            for _ in range(200):
+                assert len(cons) >= 1
+                assert not cons.is_empty()
+                snap = cons.unwrapped()
+                assert len(snap) >= 1
+                left = cons.peekleft()
+                right = cons.peekright()
+                assert left is not None
+                assert right is not None
+                check_record(left)
+                check_record(right)
+
+            for _ in range(40):
+                batch = cons.consume_all()
+                assert 0 <= len(batch) <= 64
+                for item in batch:
+                    check_record(item)
+                while cons.is_empty():
+                    time.sleep(0.0005)
+                bufs = [bytearray(32) for _ in range(4)]
+                n_copied = cons.consume_all_into(bufs)
+                assert 1 <= n_copied <= 4
+                for idx in range(n_copied):
+                    check_record(bytes(bufs[idx][:24]))
+                while cons.is_empty():
+                    time.sleep(0.0005)
+        finally:
+            stop.set()
+            for proc in (p0, p1):
+                proc.join(timeout=10.0)
+                if proc.is_alive():
+                    proc.terminate()
+                    proc.join(timeout=2.0)
+            cons.close()
+            if os.path.exists(shm_path):
+                os.unlink(shm_path)
+
+        assert p0.exitcode == 0 and p1.exitcode == 0
+
+    def test_consume_into_releases_gil_while_waiting(self, shm_path: str) -> None:
+        """Blocking MPSC consume_into() releases the GIL so another Python thread can produce."""
+        with ShmMpscProducer(
+            shm_path, 4096, num_rings=2, create=True, unlink_on_close=True
+        ) as prod:
+            with ShmMpscConsumer(shm_path, spin_wait=64) as cons:
+                dst = bytearray(32)
+                result: list[int] = []
+                started = threading.Event()
+
+                def consumer_thread() -> None:
+                    started.set()
+                    result.append(cons.consume_into(dst))
+
+                t = threading.Thread(target=consumer_thread)
+                t.start()
+                assert started.wait(timeout=2.0)
+                acc = sum(range(50_000))
+                assert acc == 1_249_975_000
+                assert prod.insert(b"mpsc-gil-ok")
+                t.join(timeout=5.0)
+                assert not t.is_alive()
+                assert result == [11]
+                assert dst[:11] == b"mpsc-gil-ok"
+
+    def test_fork_child_close_does_not_unlink_parent_file(self, tmp_path: Path) -> None:
+        """Forked child closing an inherited MPSC producer does not unlink parent file or release shard."""
+        shm_file = str(tmp_path / "fork_mpsc.bin")
+        script = f"""
+import os
+from mm_toolbox.ringbuffer.shm import ShmMpscProducer, ShmMpscConsumer
+
+path = {shm_file!r}
+prod = ShmMpscProducer(path, 4096, num_rings=1, create=True, unlink_on_close=True)
+assert prod.insert(b"parent-before")
+pid = os.fork()
+if pid == 0:
+    try:
+        try:
+            prod.insert(b"child-write")
+            os._exit(2)
+        except RuntimeError:
+            pass
+        prod.close()
+        os._exit(0)
+    except BaseException:
+        os._exit(3)
+_, status = os.waitpid(pid, 0)
+assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, f"child status={{status}}"
+assert os.path.exists(path), "child close unlinked parent MPSC SHM file!"
+# Single-shard claim must still belong to parent (another attach must fail)
+try:
+    ShmMpscProducer(path, 4096, num_rings=1, create=False)
+    raise AssertionError("parent shard lease was erroneously released by child")
+except RuntimeError:
+    pass
+assert prod.insert(b"parent-after")
+with ShmMpscConsumer(path) as cons:
+    assert cons.consume_all() == [b"parent-before", b"parent-after"]
+prod.close()
+assert not os.path.exists(path), "parent close should unlink file"
+"""
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2] / "src")
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+
+    def test_o_nofollow_rejects_symlinks(self, tmp_path: Path) -> None:
+        """Symlinks are rejected for MPSC create=True, create=False, and consumer attach."""
+        real_path = tmp_path / "real_mpsc.bin"
+        link_path = tmp_path / "link_mpsc.bin"
+
+        os.symlink(str(real_path), str(link_path))
+        with pytest.raises(OSError):
+            ShmMpscProducer(str(link_path), 4096, num_rings=2, create=True)
+        os.unlink(link_path)
+
+        with ShmMpscProducer(
+            str(real_path), 4096, num_rings=2, create=True, unlink_on_close=True
+        ):
+            os.symlink(str(real_path), str(link_path))
+            try:
+                with pytest.raises(OSError):
+                    ShmMpscConsumer(str(link_path))
+                with pytest.raises(OSError):
+                    ShmMpscProducer(str(link_path), 4096, num_rings=2, create=False)
+            finally:
+                os.unlink(link_path)
+
+    def test_capacity_bytes_above_2gib_and_bounds_validation(
+        self, tmp_path: Path
+    ) -> None:
+        """capacity_bytes > 2 GiB does not raise 32-bit OverflowError; > 2**62 raises ValueError."""
+        missing = str(tmp_path / "missing_large_mpsc.bin")
+        with pytest.raises(FileNotFoundError):
+            ShmMpscProducer(missing, 3 * (1 << 30), num_rings=2, create=False)
+
+        cfg = ShmMpscConfig(path=missing, capacity_bytes=3 * (1 << 30), num_rings=2)
+        assert cfg.capacity_bytes == 3 * (1 << 30)
+
+        with pytest.raises(ValueError):
+            ShmMpscProducer(missing, (1 << 62) + 1, num_rings=2, create=True)
+        with pytest.raises(ValueError):
+            ShmMpscConfig(path=missing, capacity_bytes=(1 << 62) + 1, num_rings=2)
+
+    def test_constructor_rejects_unlink_without_create(self, shm_path: str) -> None:
+        """ShmMpscProducer raises ValueError when create=False and unlink_on_close=True."""
+        with pytest.raises(ValueError, match="unlink_on_close requires create=True"):
+            ShmMpscProducer(
+                shm_path, 4096, num_rings=2, create=False, unlink_on_close=True
+            )
 
 
 def _competing_producer(path, barrier, release, results):
