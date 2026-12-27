@@ -269,7 +269,7 @@ class TestFileLogHandler:
             "h = FileLogHandler(sys.argv[1], create=True)\n"
             "try:\n"
             "    h.open()\n"
-            "    h.push(['café 日本語 🚀'])\n"
+            "    h.push(['caf\\u00e9 \\u65e5\\u672c\\u8a9e \\U0001f680'])\n"
             "finally:\n"
             "    h.close()\n"
         )
@@ -277,15 +277,15 @@ class TestFileLogHandler:
         env["LC_ALL"] = "C"
         env["LANG"] = "C"
         env["PYTHONUTF8"] = "0"
-        env["PYTHONPATH"] = os.environ.get("PYTHONPATH", "src")
+        env["PYTHONCOERCECLOCALE"] = "0"
         result = subprocess.run(
             [sys.executable, "-c", script, str(path)],
             env=env,
             capture_output=True,
             text=True,
             timeout=10,
-            check=True,
         )
+        assert result.returncode == 0, result.stderr
         assert not result.stderr
         assert path.read_text(encoding="utf-8").splitlines() == ["café 日本語 🚀"]
 
