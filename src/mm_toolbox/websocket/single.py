@@ -28,6 +28,48 @@ from mm_toolbox.websocket.connection import (
 _logger = logging.getLogger(__name__)
 
 
+def _validate_on_message(on_message: Callable[[bytes], None]) -> None:
+    """Validate that on_message is a synchronous single-bytes-arg callable."""
+    if not callable(on_message):
+        raise ValueError(
+            "Invalid on_message callback; expected a synchronous callable taking a "
+            "single bytes argument"
+        )
+    if inspect.iscoroutinefunction(on_message) or inspect.iscoroutinefunction(
+        getattr(on_message, "__call__", None)
+    ):
+        raise ValueError(
+            "Invalid on_message callback; async coroutine functions are not supported"
+        )
+    sig = inspect.signature(on_message)
+    if len(sig.parameters) != 1:
+        raise ValueError(
+            f"Invalid on_message signature; expected a single bytes "
+            f"argument but got {sig}"
+        )
+    param = next(iter(sig.parameters.values()))
+    if param.kind not in (
+        inspect.Parameter.POSITIONAL_ONLY,
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+    ):
+        raise ValueError(
+            f"Invalid on_message signature; expected a single positional bytes "
+            f"argument but got {sig}"
+        )
+    try:
+        type_hints = get_annotations(on_message, eval_str=False)
+    except Exception:
+        type_hints = {}
+    param_type = type_hints.get(param.name, param.annotation)
+    if param_type == "bytes":
+        param_type = bytes
+    if param_type is not bytes:
+        raise ValueError(
+            f"Invalid on_message signature; expected a single bytes "
+            f"argument but got {sig}"
+        )
+
+
 class WsSingle:
     """A convenience wrapper around WsConnection for single-connection usage.
 
@@ -59,28 +101,11 @@ class WsSingle:
         self._start_task: asyncio.Task | None = None
         self._reconnect_task: asyncio.Task | None = None
         self._connect_task: asyncio.Task[WsConnection] | None = None
+        self._connect_waiters = 0
 
-        # Verify the signature of the on_message, must be a single bytes arg
+        # Verify the signature of on_message: must be a sync single positional bytes arg
         if on_message is not None:
-            sig = inspect.signature(on_message)
-            if len(sig.parameters) != 1:
-                raise ValueError(
-                    f"Invalid on_message signature; expected a single bytes "
-                    f"argument but got {sig}"
-                )
-            param = next(iter(sig.parameters.values()))
-            try:
-                type_hints = get_annotations(on_message, eval_str=False)
-            except Exception:
-                type_hints = {}
-            param_type = type_hints.get(param.name, param.annotation)
-            if param_type == "bytes":
-                param_type = bytes
-            if param_type is not bytes:
-                raise ValueError(
-                    f"Invalid on_message signature; expected a single bytes "
-                    f"argument but got {sig}"
-                )
+            _validate_on_message(on_message)
 
         self._on_message = on_message or self.__default_on_message
 
@@ -120,13 +145,22 @@ class WsSingle:
         """
         try:
             self._on_message(msg)
-        except Exception as exc:
-            print(f"Error in on_message callback: {exc}")
+        except Exception:
+            _logger.exception("Error in on_message callback")
 
     def _track_task(self, task: asyncio.Task) -> asyncio.Task:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
         return task
+
+    def _cleanup_abandoned_connect(self, task: asyncio.Task[WsConnection]) -> None:
+        """Close an unowned connection left behind when all waiters cancel."""
+        if task.cancelled():
+            return
+        if task.exception() is None:
+            conn = task.result()
+            if self._ws_conn is not conn:
+                conn.close()
 
     async def _connect(self) -> None:
         if self._closed:
@@ -138,16 +172,28 @@ class WsSingle:
                 asyncio.create_task(WsConnection.new(self._ringbuffer, self._config))
             )
             self._connect_task = task
+        self._connect_waiters += 1
         try:
-            conn = await task
+            conn = await asyncio.shield(task)
         except BaseException:
-            # The connector may have completed just before its awaiting owner
-            # was cancelled. Its successful transport still needs an owner.
-            if task.done() and not task.cancelled() and task.exception() is None:
-                task.result().close()
+            self._connect_waiters -= 1
+            # Only tear down the shared connector if no other waiter still
+            # relies on it and no waiter already claimed the live socket.
+            if self._connect_waiters == 0:
+                if self._connect_task is task:
+                    self._connect_task = None
+                if task.done():
+                    self._cleanup_abandoned_connect(task)
+                else:
+                    task.add_done_callback(self._cleanup_abandoned_connect)
+                    task.cancel()
             raise
+        self._connect_waiters -= 1
+        if self._connect_waiters == 0 and self._connect_task is task:
+            self._connect_task = None
         if self._closed:
-            conn.close()
+            if self._ws_conn is not conn:
+                conn.close()
             raise RuntimeError("WebSocket client closed during connection")
         self._ws_conn = conn
 
@@ -216,6 +262,12 @@ class WsSingle:
         finally:
             self.close()
             self._tasks.discard(task)
+            pending = [t for t in tuple(self._tasks) if t is not task]
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+                for t in pending:
+                    if t.done():
+                        self._tasks.discard(t)
 
     def close(self) -> None:
         """Permanently stop owned work and wake readers; queued bytes may drain.
@@ -271,7 +323,11 @@ class WsSingle:
             disconnected.
 
         """
-        if self._ws_conn is not None:
+        if (
+            not self._closed
+            and self._ws_conn is not None
+            and self._ws_conn.is_connected()
+        ):
             return self._ws_conn.get_latency_ms()
         return 0.0
 
@@ -283,7 +339,11 @@ class WsSingle:
             disconnected.
 
         """
-        if self._ws_conn is not None:
+        if (
+            not self._closed
+            and self._ws_conn is not None
+            and self._ws_conn.is_connected()
+        ):
             return self._ws_conn.get_seq_id()
         return 0
 
@@ -323,10 +383,12 @@ class WsSingle:
         """Close and wait for owned connection and callback work to terminate."""
         self.close()
         current = asyncio.current_task()
-        await asyncio.gather(
-            *(task for task in tuple(self._tasks) if task is not current),
-            return_exceptions=True,
-        )
+        pending = [task for task in tuple(self._tasks) if task is not current]
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+            for task in pending:
+                if task.done():
+                    self._tasks.discard(task)
 
     def __aiter__(self) -> Self:
         """Return the single-consumer message iterator."""

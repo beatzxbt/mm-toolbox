@@ -2,11 +2,12 @@
 
 Layer-1 tests focusing on WsConnectionConfig validation as used by WsSingle.
 Covers explicit construction, default factory behavior, custom overrides,
-connection ID uniqueness, and validation of positive constraints.
+collision-free connection ID uniqueness, and validation of positive constraints.
 """
 
 from __future__ import annotations
 
+import pytest
 
 from mm_toolbox.websocket.connection import WsConnectionConfig
 
@@ -56,32 +57,19 @@ class TestWsConnectionConfig:
         assert config.latency_ping_interval_ms == 250
 
     def test_connection_id_uniqueness(self) -> None:
-        """Given 100 default factory calls, When IDs are compared, Then at least 95 are unique.
-
-                Collisions are statistically unlikely but possible; this test
-        ensures the entropy source is functioning."""
+        """H2: Given 100 default factory calls, all 100 generated conn_ids are strictly unique."""
         ids = {WsConnectionConfig.default("wss://test.com").conn_id for _ in range(100)}
-        assert len(ids) >= 95
+        assert len(ids) == 100
 
     def test_invalid_max_frame_size(self) -> None:
-        """Given max_frame_size=0, When default is called, Then ValueError is raised.
-
-        Zero or negative frame sizes would break the websocket handshake."""
-        try:
+        """Given max_frame_size=0, When default is called, Then ValueError is raised."""
+        with pytest.raises(ValueError, match="max_frame_size"):
             WsConnectionConfig.default("wss://test.com", max_frame_size=0)
-            raise AssertionError("Expected ValueError for max_frame_size=0")
-        except ValueError as exc:
-            assert "max_frame_size" in str(exc)
 
     def test_invalid_latency_ping_interval(self) -> None:
-        """Given latency_ping_interval_ms=0, When default is called, Then ValueError is raised.
-
-        Zero or negative intervals would disable heartbeat checks entirely."""
-        try:
+        """Given latency_ping_interval_ms=0, When default is called, Then ValueError is raised."""
+        with pytest.raises(ValueError, match="latency_ping_interval_ms"):
             WsConnectionConfig.default(
                 "wss://test.com",
                 latency_ping_interval_ms=0,
             )
-            raise AssertionError("Expected ValueError for latency_ping_interval_ms=0")
-        except ValueError as exc:
-            assert "latency_ping_interval_ms" in str(exc)

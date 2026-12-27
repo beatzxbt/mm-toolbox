@@ -85,6 +85,7 @@ cdef class WsConnection(WSListener):
 
         bytearray         _unfin_msg_buffer
         Py_ssize_t        _unfin_msg_size
+        bint              _in_fragment
 
         WSTransport       _transport
         bint              _should_stop
@@ -94,7 +95,7 @@ cdef class WsConnection(WSListener):
 
         object            _config
 
-    cpdef int           get_seq_id(self)
+    cpdef i64           get_seq_id(self)
     cpdef i64           get_dropped_messages(self)
     cpdef double        get_latency_ms(self)
     cpdef bint          is_connected(self)

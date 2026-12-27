@@ -2,13 +2,13 @@
 
 Layer-2 tests validating graceful degradation under adverse conditions:
 connection refusal, timeout, mid-stream disconnect, protocol errors,
-rapid churn, callback exceptions, and auto-reconnect recovery.
+rapid churn, callback exception isolation, and auto-reconnect recovery.
 """
 
 from __future__ import annotations
 
 import asyncio
-import contextlib
+import logging
 from types import SimpleNamespace
 
 import msgspec
@@ -23,21 +23,12 @@ from tests.websocket.conftest import _until
 async def wait_for_single_state(
     ws: WsSingle, expected: ConnectionState, timeout_s: float = 2.0
 ) -> None:
-    """Wait for a WsSingle instance to reach the expected state.
-
-    Args:
-        ws: WsSingle instance.
-        expected: Expected connection state.
-        timeout_s: Timeout in seconds.
-
-    Raises:
-        AssertionError: If state is not reached in time.
-    """
+    """Wait for a WsSingle instance to reach the expected state."""
     start = asyncio.get_running_loop().time()
     while (asyncio.get_running_loop().time() - start) < timeout_s:
         if ws.get_state() == expected:
             return
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.01)
     raise AssertionError(f"Timed out waiting for {expected}")
 
 
@@ -47,19 +38,14 @@ class TestWsSingleErrorScenarios:
 
     async def test_connection_refused(self) -> None:
         """Given a non-listening port, When WsSingle tries to connect, Then an exception is raised promptly."""
-        config = WsConnectionConfig.default("wss://127.0.0.1:1")
-        config.wss_url = "ws://127.0.0.1:1"
+        config = WsConnectionConfig.default("ws://127.0.0.1:1")
         ws = WsSingle(config)
         with pytest.raises(Exception):
             await ws.__aenter__()
 
     async def test_connection_timeout(self) -> None:
-        """Given an unreachable host, When connect is attempted with a short timeout, Then it fails fast.
-
-                Fast failure is important so that unresponsive endpoints do not
-        block the event loop indefinitely."""
-        config = WsConnectionConfig.default("wss://127.0.0.1:2")
-        config.wss_url = "ws://127.0.0.1:2"
+        """Given an unreachable host, When connect is attempted with a short timeout, Then it fails fast."""
+        config = WsConnectionConfig.default("ws://127.0.0.1:2")
         ws = WsSingle(config)
         with pytest.raises((asyncio.TimeoutError, OSError, Exception)):
             await asyncio.wait_for(ws.__aenter__(), timeout=0.2)
@@ -71,7 +57,9 @@ class TestWsSingleErrorScenarios:
     ) -> None:
         """Given a server that closes mid-traffic, When the close frame arrives, Then state transitions to DISCONNECTED."""
         async with server_send_close_frame:
-            config = connection_config_factory(server_send_close_frame)
+            config = connection_config_factory(
+                server_send_close_frame, auto_reconnect=False
+            )
             async with WsSingle(config) as ws:
                 ws.send_data(b"trigger-close")
                 await wait_for_single_state(
@@ -85,7 +73,9 @@ class TestWsSingleErrorScenarios:
     ) -> None:
         """Given a server that sends malformed frames, When they arrive, Then the connection triggers disconnect handling."""
         async with server_send_invalid_frames:
-            config = connection_config_factory(server_send_invalid_frames)
+            config = connection_config_factory(
+                server_send_invalid_frames, auto_reconnect=False
+            )
             async with WsSingle(config) as ws:
                 ws.send_data(b"trigger-invalid")
                 await wait_for_single_state(
@@ -97,10 +87,7 @@ class TestWsSingleErrorScenarios:
         basic_server,
         connection_config_factory,
     ) -> None:
-        """Given 3 rapid open/close cycles, When completed, Then no resources are leaked.
-
-                Repeated churn is a common pattern in reconnect-heavy clients;
-        this guards against fd and task leaks."""
+        """Given 3 rapid open/close cycles, When completed, Then no resources are leaked."""
         async with basic_server:
             for _ in range(3):
                 config = connection_config_factory(basic_server)
@@ -113,29 +100,39 @@ class TestWsSingleErrorScenarios:
         self,
         basic_server,
         connection_config_factory,
+        caplog,
     ) -> None:
-        """Given a message callback that raises, When a message arrives, Then the exception is caught and the connection stays CONNECTED."""
+        """Given an on_message callback that raises an uncaught error, _dispatch_message logs it and keeps delivering subsequent messages."""
         async with basic_server:
             config = connection_config_factory(basic_server)
-            errors: list[str] = []
+            seen: list[bytes] = []
+            decoded: list[object] = []
 
             def on_message(msg: bytes) -> None:
-                """Attempt JSON decoding to simulate processing errors."""
-                try:
-                    msgspec.json.decode(msg)
-                except Exception as exc:
-                    errors.append(str(exc))
+                seen.append(msg)
+                # Intentionally do not catch DecodeError so _dispatch_message handles it
+                decoded.append(msgspec.json.decode(msg))
 
             ws = WsSingle(config, on_message=on_message)
             task = asyncio.create_task(ws.start())
-            await asyncio.sleep(0.2)
-            await basic_server.send_to_all_clients(b"{not-json}")
-            await asyncio.sleep(0.2)
-            assert errors
-            ws.close()
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+            try:
+                with caplog.at_level(
+                    logging.ERROR, logger="mm_toolbox.websocket.single"
+                ):
+                    await _until(lambda: ws.get_state() == ConnectionState.CONNECTED)
+                    await basic_server.send_to_all_clients(b"{not-json}")
+                    await basic_server.send_to_all_clients(b'{"ok": 1}')
+                    await _until(lambda: len(seen) >= 2)
+                assert seen == [b"{not-json}", b'{"ok": 1}']
+                assert decoded == [{"ok": 1}]
+                assert ws.get_state() == ConnectionState.CONNECTED
+                assert any(
+                    "Error in on_message callback" in rec.message
+                    for rec in caplog.records
+                )
+            finally:
+                ws.close()
+                await asyncio.wait_for(task, timeout=2.0)
 
     async def test_start_auto_reconnect_continues_after_disconnect(
         self,
@@ -143,31 +140,36 @@ class TestWsSingleErrorScenarios:
         basic_server,
         connection_config_factory,
     ) -> None:
-        """Given auto_reconnect=True and a server that closes, When the URL is switched to a healthy server, Then reconnection succeeds and messages flow again.
+        """Given auto_reconnect=True and a server that closes, When the URL switches to a healthy server, Then reconnection succeeds."""
+        ws: WsSingle | None = None
+        task: asyncio.Task[None] | None = None
+        try:
+            async with server_send_close_frame:
+                config = connection_config_factory(
+                    server_send_close_frame, auto_reconnect=True
+                )
+                ws = WsSingle(config)
+                task = asyncio.create_task(ws.start())
+                await _until(lambda: ws.get_state() == ConnectionState.CONNECTED)
+                ws.send_data(b"trigger-close")
+                await _until(lambda: ws.get_state() == ConnectionState.DISCONNECTED)
 
-                This simulates a real-world failover where the primary endpoint
-        becomes unhealthy and the client must transparently resume."""
-        async with server_send_close_frame:
-            config = connection_config_factory(
-                server_send_close_frame, auto_reconnect=True
-            )
-            ws = WsSingle(config)
-            task = asyncio.create_task(ws.start())
-            await asyncio.sleep(0.2)
-            ws.send_data(b"trigger-close")
-            await asyncio.sleep(0.3)
-
-        async with basic_server:
-            config.wss_url = basic_server.uri
-            ws._config.wss_url = basic_server.uri
-            await asyncio.sleep(2.5)
-            ws.send_data(b"after-reconnect")
-            await asyncio.sleep(0.3)
-            assert b"after-reconnect" in basic_server.get_received_messages()
-            ws.close()
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+            async with basic_server:
+                config.wss_url = basic_server.uri
+                ws._config.wss_url = basic_server.uri
+                await _until(
+                    lambda: ws.get_state() == ConnectionState.CONNECTED, timeout=4.0
+                )
+                ws.send_data(b"after-reconnect")
+                await _until(
+                    lambda: b"after-reconnect" in basic_server.get_received_messages()
+                )
+                assert b"after-reconnect" in basic_server.get_received_messages()
+        finally:
+            if ws is not None:
+                ws.close()
+            if task is not None:
+                await asyncio.wait_for(task, timeout=2.0)
 
     async def test_send_data_no_op_when_none(self) -> None:
         """Given a WsSingle with no underlying connection, When send_data is called, Then it raises a disconnected error."""

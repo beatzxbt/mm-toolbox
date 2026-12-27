@@ -66,6 +66,7 @@ async def test_single_lifetime_count_survives_reconnect_and_close(burst_server):
     try:
         for expected in (128, 256):
             await ws._connect()
+            assert ws._ws_conn is not None
             await _received(ws._ws_conn, 132)
             assert ws.get_dropped_messages() == expected
             ws._ws_conn.close()
@@ -80,7 +81,7 @@ async def test_single_lifetime_count_survives_reconnect_and_close(burst_server):
 async def test_loss_during_failed_open_is_counted_before_listener_is_returned(
     client_type, burst_server, monkeypatch
 ):
-    original_connect = connection_module.ws_connect
+    original_connect = getattr(connection_module, "ws_connect")
 
     async def fail_after_receiving(**kwargs):
         transport, listener = await original_connect(**kwargs)

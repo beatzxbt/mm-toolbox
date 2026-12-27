@@ -1,23 +1,15 @@
 """Connection management tests for WsPool.
 
-Layer-2 tests validating WsPool interface behaviors and connection lifecycle
-without requiring deep integration paths.
-
-Key coverage:
-- Initial state (DISCONNECTED, zero connections).
-- Callback signature validation (must accept exactly one bytes arg).
-- Configuration updates via set_on_connect.
-- Safe operations when disconnected (send_data raises RuntimeError).
-- Pool opens the requested number of connections.
-- Connections are stored in the internal map.
-- Failed connections are removed and the fastest connection updates.
-- Concurrent connection setup initializes all requested connections.
+Layer-2 tests validating WsPool interface behaviors, callback signature
+validation (M6), connection lifecycle, pool-local conn_id uniqueness (H2),
+outage recovery, and auto_reconnect=False shutdown (H1).
 """
 
 from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -32,16 +24,21 @@ def noop_message_handler(msg: bytes) -> None:
     return None
 
 
+class _SyncCallableHandler:
+    def __call__(self, msg: bytes) -> None:
+        return None
+
+
+class _AsyncCallableHandler:
+    async def __call__(self, msg: bytes) -> None:
+        return None
+
+
 class TestWsPoolInterface:
     """Layer-2 tests for WsPool interface behaviors without starting connections."""
 
     @pytest.fixture
     def config(self) -> WsConnectionConfig:
-        """Build a default WsConnectionConfig for tests.
-
-        Returns:
-            Default config instance.
-        """
         return WsConnectionConfig.default("wss://test.com")
 
     def test_initialization(self, config: WsConnectionConfig) -> None:
@@ -51,17 +48,62 @@ class TestWsPoolInterface:
         assert pool.get_connection_count() == 0
 
     def test_callback_validation(self, config: WsConnectionConfig) -> None:
-        """Given valid and invalid callbacks, Then only the valid one is accepted.
+        """M6: Valid sync single-positional-bytes callables succeed; async, kw-only, varargs, and bad annotations fail."""
 
-                Invalid signatures (missing arg or too many args) must be caught
-        early to prevent runtime frame-dispatch errors."""
-        WsPool(config, on_message=noop_message_handler)
-
-        def invalid_callback() -> None:
+        def pos_only_cb(msg: bytes, /) -> None:
             return None
 
-        with pytest.raises(ValueError):
-            WsPool(config, on_message=invalid_callback)
+        def default_cb(msg: bytes = b"") -> None:
+            return None
+
+        for valid_cb in (
+            noop_message_handler,
+            pos_only_cb,
+            default_cb,
+            _SyncCallableHandler(),
+        ):
+            WsPool(config, on_message=valid_cb)
+
+        def invalid_no_args() -> None:
+            return None
+
+        def invalid_two_args(_a: bytes, _b: bytes) -> None:
+            return None
+
+        def invalid_unannotated(_msg) -> None:
+            return None
+
+        def invalid_str(_msg: str) -> None:
+            return None
+
+        def invalid_kwonly(*, msg: bytes) -> None:
+            return None
+
+        def invalid_varargs(*args: bytes) -> None:
+            return None
+
+        def invalid_varkwargs(**kwargs: bytes) -> None:
+            return None
+
+        async def invalid_async(msg: bytes) -> None:
+            return None
+
+        invalid_cases: list[Any] = [
+            invalid_no_args,
+            invalid_two_args,
+            invalid_unannotated,
+            lambda msg: None,
+            invalid_str,
+            invalid_kwonly,
+            invalid_varargs,
+            invalid_varkwargs,
+            invalid_async,
+            _AsyncCallableHandler(),
+            42,
+        ]
+        for bad_cb in invalid_cases:
+            with pytest.raises(ValueError):
+                WsPool(config, on_message=bad_cb)
 
     def test_configuration_updates(self, config: WsConnectionConfig) -> None:
         """Given a pool, When set_on_connect is called, Then the config is updated."""
@@ -95,9 +137,7 @@ class TestWsPoolConnectionManagement:
                 config, on_message=noop_message_handler, pool_config=pool_config
             )
             async with pool:
-                await asyncio.sleep(0.5)
                 assert pool.get_connection_count() == pool_config.num_connections
-            pool.close()
 
     async def test_pool_adds_connection_to_pool(
         self,
@@ -112,19 +152,14 @@ class TestWsPoolConnectionManagement:
                 config, on_message=noop_message_handler, pool_config=pool_config
             )
             async with pool:
-                await asyncio.sleep(0.5)
                 assert len(pool._conns) == pool_config.num_connections
-            pool.close()
 
     async def test_pool_removes_failed_connection(
         self,
         basic_server,
         connection_config_factory,
     ) -> None:
-        """Given a pool with an active connection, When that connection is closed and removed, Then the fastest connection is updated.
-
-                Stale references in the fast-connection slot would cause sends to
-        a dead transport, so this update must happen promptly."""
+        """Given a pool with an active connection, When that connection is closed and removed, Then the fastest connection updates."""
         async with basic_server:
             config = connection_config_factory(basic_server)
             pool_config = WsPoolConfig(num_connections=2, evict_interval_s=60)
@@ -132,13 +167,12 @@ class TestWsPoolConnectionManagement:
                 config, on_message=noop_message_handler, pool_config=pool_config
             )
             async with pool:
-                await asyncio.sleep(0.5)
                 conn = next(iter(pool._conns.values()))
                 conn.close()
                 pool._conns.pop(conn.get_config().conn_id, None)
                 pool._update_fast_connection()
                 assert conn not in pool._conns.values()
-            pool.close()
+                assert pool._fast_conn is not conn
 
     async def test_pool_concurrent_connection_setup(
         self,
@@ -153,9 +187,58 @@ class TestWsPoolConnectionManagement:
                 config, on_message=noop_message_handler, pool_config=pool_config
             )
             async with pool:
-                await asyncio.sleep(0.5)
                 assert pool.get_connection_count() == pool_config.num_connections
-            pool.close()
+
+
+@pytest.mark.asyncio
+async def test_pool_open_guarantees_unique_conn_ids_even_on_factory_collision(
+    monkeypatch,
+):
+    """H2: Even if WsConnectionConfig.default collides on conn_id, WsPool never overwrites a live socket."""
+    opened: list[_Connection] = []
+
+    def colliding_default(wss_url: str, **kwargs: Any) -> WsConnectionConfig:
+        return WsConnectionConfig(
+            conn_id=999,
+            wss_url=wss_url,
+            on_connect=kwargs.get("on_connect") or [],
+            auto_reconnect=(
+                kwargs["auto_reconnect"]
+                if kwargs.get("auto_reconnect") is not None
+                else True
+            ),
+            max_frame_size=kwargs.get("max_frame_size") or 1_048_576,
+            latency_ping_interval_ms=kwargs.get("latency_ping_interval_ms") or 1000,
+            receive_buffer_capacity=kwargs.get("receive_buffer_capacity") or 4096,
+            receive_buffer_max_bytes=kwargs.get("receive_buffer_max_bytes")
+            or 16 * 1024 * 1024,
+        )
+
+    async def connect(ringbuffer, config):
+        await asyncio.sleep(0)
+        conn = _Connection(config)
+        opened.append(conn)
+        return conn
+
+    monkeypatch.setattr(
+        pool_module,
+        "WsConnectionConfig",
+        SimpleNamespace(default=colliding_default),
+    )
+    monkeypatch.setattr(pool_module, "WsConnection", SimpleNamespace(new=connect))
+
+    pool = WsPool(
+        WsConnectionConfig.default("ws://localhost"),
+        pool_config=WsPoolConfig(num_connections=4, evict_interval_s=60),
+    )
+    async with pool:
+        assert len(opened) == 4
+        assert len(pool._conns) == 4
+        assert pool.get_connection_count() == 4
+        assert set(pool._conns.values()) == set(opened)
+        # Every stored key matches its connection's config.conn_id
+        for key, conn in pool._conns.items():
+            assert conn.get_config().conn_id == key
 
 
 @pytest.mark.asyncio
@@ -186,11 +269,13 @@ async def test_pool_recovers_after_every_socket_is_lost(monkeypatch):
         await _until(lambda: pool.get_connection_count() == 2)
         assert pool.get_state() == ConnectionState.CONNECTED
     assert not pool._replacement_tasks
+    assert not pool._tasks
     assert pool._eviction_task is None
 
 
 @pytest.mark.asyncio
 async def test_pool_no_recovery_when_disabled(monkeypatch):
+    """H1: With auto_reconnect=False, when all sockets die, _timed_operations stops the ringbuffer and exits cleanly."""
     attempts = 0
 
     async def connect(ringbuffer, config):
@@ -199,26 +284,18 @@ async def test_pool_no_recovery_when_disabled(monkeypatch):
         return _Connection(config)
 
     monkeypatch.setattr(pool_module, "WsConnection", SimpleNamespace(new=connect))
-    config = WsConnectionConfig.default("ws://localhost")
-    config.auto_reconnect = False
+    config = WsConnectionConfig.default("ws://localhost", auto_reconnect=False)
     async with WsPool(config, pool_config=WsPoolConfig(2, 60)) as pool:
         assert attempts == 2
+        eviction_task = pool._eviction_task
+        assert eviction_task is not None
         for conn in pool._conns.values():
             conn.close()
 
-        tick_seen = asyncio.Event()
-        original_sleep = asyncio.sleep
-
-        async def hold_after_pool_tick(delay):
-            if asyncio.current_task() is pool._eviction_task:
-                tick_seen.set()
-                await asyncio.Future()
-            await original_sleep(delay)
-
-        with monkeypatch.context() as patcher:
-            patcher.setattr(pool_module.asyncio, "sleep", hold_after_pool_tick)
-            await asyncio.wait_for(tick_seen.wait(), timeout=1.0)
-            assert pool.get_connection_count() == 0
-            assert pool.get_state() == ConnectionState.DISCONNECTED
-            assert not pool._replacement_tasks
+        await asyncio.wait_for(eviction_task, timeout=1.0)
+        assert pool.get_connection_count() == 0
+        assert pool.get_state() == ConnectionState.DISCONNECTED
+        assert not pool._replacement_tasks
+        with pytest.raises(StopAsyncIteration):
+            await asyncio.wait_for(anext(pool), timeout=0.5)
         assert attempts == 2

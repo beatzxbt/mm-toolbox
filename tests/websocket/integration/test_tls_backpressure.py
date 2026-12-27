@@ -89,11 +89,11 @@ async def test_verified_tls_pause_resume_has_no_callback_errors(
 
                 reader = asyncio.create_task(consume())
                 try:
-                    conns = (
-                        [client._ws_conn]
-                        if connections == 1
-                        else list(client._conns.values())
-                    )
+                    if isinstance(client, WsSingle):
+                        assert client._ws_conn is not None
+                        conns = [client._ws_conn]
+                    else:
+                        conns = list(client._conns.values())
                     for phase in range(phases):
                         client.send_data(b"next phase", only_fastest=False)
                         await asyncio.wait_for(completed[phase].wait(), 5)

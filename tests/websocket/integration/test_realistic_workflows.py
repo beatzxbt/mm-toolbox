@@ -20,6 +20,7 @@ import pytest
 from mm_toolbox.ringbuffer.bytes import BytesRingBuffer
 from mm_toolbox.websocket.connection import ConnectionState, WsConnection
 from mm_toolbox.websocket.single import WsSingle
+from tests.websocket.conftest import _until
 
 
 @pytest.mark.asyncio
@@ -38,6 +39,7 @@ class TestWebSocketWorkflows:
             target = b"welcome"
 
             async with WsSingle(config) as ws:
+                await _until(lambda: bool(basic_server._clients))
 
                 async def _collector() -> None:
                     async for msg in ws:
@@ -46,10 +48,15 @@ class TestWebSocketWorkflows:
                             break
 
                 task = asyncio.create_task(_collector())
-                await asyncio.sleep(0.2)
-                ws.send_data(b"hello")
-                await basic_server.send_to_all_clients(b"welcome")
-                await asyncio.wait_for(task, timeout=2.0)
+                try:
+                    ws.send_data(b"hello")
+                    await basic_server.send_to_all_clients(b"welcome")
+                    await asyncio.wait_for(task, timeout=2.0)
+                finally:
+                    if not task.done():
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+
             assert collected == [target]
             assert b"hello" in basic_server.get_received_messages()
 
@@ -62,20 +69,22 @@ class TestWebSocketWorkflows:
         async with basic_server:
             ringbuffer = BytesRingBuffer(max_capacity=16, only_insert_unique=False)
             config = connection_config_factory(basic_server)
-            conn_iter = WsConnection.new_with_reconnect(ringbuffer, config)
-            iterator = conn_iter.__aiter__()
+            iterator = WsConnection.new_with_reconnect(ringbuffer, config)
+            try:
+                conn1 = await anext(iterator)
+                assert conn1.get_state() == ConnectionState.CONNECTED
+                conn1.close()
 
-            conn1 = await iterator.__anext__()
-            assert conn1.get_state() == ConnectionState.CONNECTED
-            conn1.close()
-
-            conn2 = await iterator.__anext__()
-            assert conn2.get_state() == ConnectionState.CONNECTED
-            conn2.send_data(b"reconnected")
-            await asyncio.sleep(0.2)
-            assert b"reconnected" in basic_server.get_received_messages()
-            conn2.close()
-            await iterator.aclose()
+                conn2 = await anext(iterator)
+                assert conn2.get_state() == ConnectionState.CONNECTED
+                conn2.send_data(b"reconnected")
+                await _until(
+                    lambda: b"reconnected" in basic_server.get_received_messages()
+                )
+                assert b"reconnected" in basic_server.get_received_messages()
+                conn2.close()
+            finally:
+                await iterator.aclose()
 
     async def test_error_then_recover_with_reconnect(
         self,
@@ -83,24 +92,21 @@ class TestWebSocketWorkflows:
         basic_server,
         connection_config_factory,
     ) -> None:
-        """Given a server that sends invalid frames, When the reconnect iterator switches to a healthy server, Then recovery succeeds.
-
-                This simulates a real-world scenario where one endpoint is
-        misbehaving and the client must transparently resume on a good one."""
+        """Given a server that sends invalid frames, When the reconnect iterator switches to a healthy server, Then recovery succeeds."""
         async with server_send_invalid_frames:
             ringbuffer = BytesRingBuffer(max_capacity=16, only_insert_unique=False)
             config = connection_config_factory(server_send_invalid_frames)
-            conn_iter = WsConnection.new_with_reconnect(ringbuffer, config)
-            iterator = conn_iter.__aiter__()
+            iterator = WsConnection.new_with_reconnect(ringbuffer, config)
+            try:
+                conn1 = await anext(iterator)
+                conn1.send_data(b"trigger-invalid")
+                await _until(lambda: conn1.get_state() == ConnectionState.DISCONNECTED)
+                conn1.close()
 
-            conn1 = await iterator.__anext__()
-            conn1.send_data(b"trigger-invalid")
-            await asyncio.sleep(0.2)
-            conn1.close()
-
-            async with basic_server:
-                config.wss_url = basic_server.uri
-                conn2 = await iterator.__anext__()
-                assert conn2.get_state() == ConnectionState.CONNECTED
-                conn2.close()
-            await iterator.aclose()
+                async with basic_server:
+                    config.wss_url = basic_server.uri
+                    conn2 = await anext(iterator)
+                    assert conn2.get_state() == ConnectionState.CONNECTED
+                    conn2.close()
+            finally:
+                await iterator.aclose()

@@ -72,11 +72,11 @@ async def test_receive_bursts_are_delivered_without_overwrite(
                 async with asyncio.timeout(5):
                     while len(received) < total or len(client._ringbuffer):
                         await asyncio.sleep(0)
-                conns = (
-                    [client._ws_conn]
-                    if connections == 1
-                    else list(client._conns.values())
-                )
+                if isinstance(client, WsSingle):
+                    assert client._ws_conn is not None
+                    conns = [client._ws_conn]
+                else:
+                    conns = list(client._conns.values())
                 async with asyncio.timeout(5):
                     while any(conn.get_seq_id() != total for conn in conns) or len(
                         client._ringbuffer
