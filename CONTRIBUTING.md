@@ -501,7 +501,7 @@ uv run pytest tests/moving_average/test_moving_average_base.py -xvv
 | ----------------------- | --------------------------------------------------------- |
 | `make fix`              | Run formatter + typechecker (do this before every commit) |
 | `make format`           | Run ruff format + ruff check --fix                        |
-| `make typecheck`        | Run `ty` type checker on `src/`, `scripts/`, `examples/`, `benchmarks/`, and typed test suites |
+| `make typecheck`        | Run `ty` type checker across `src/`, `tests/`, `examples/`, `benchmarks/`, and `scripts/` |
 | `make test-all`         | Run full C + Python test suite                            |
 | `make test-py`          | Run Python tests only                                     |
 | `make test-c`           | Run C unit tests only                                     |

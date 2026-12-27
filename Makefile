@@ -11,7 +11,7 @@ format: ## Format code using ruff
 	uv run ruff check --fix --unsafe-fixes .
 
 typecheck: ## Run static type checking
-	uv run ty check src/ scripts/ examples/ benchmarks/ tests/candles/ tests/logging/ tests/moving_average/ tests/rate_limiter/ tests/misc/ tests/rounding/ tests/time/ tests/weights/ tests/examples/ tests/benchmarks/ tests/test_release_artifact_validation.py
+	uv run ty check src/ tests/ examples/ benchmarks/ scripts/
 
 fix: ## Run all formatters and typecheck
 	$(MAKE) format typecheck
