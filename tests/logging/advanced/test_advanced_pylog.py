@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import pytest
 
-from mm_toolbox.logging.advanced.pylog import PyLog, PyLogLevel
+from mm_toolbox.logging.advanced.pylog import PyLog, PyLogLevel, format_log
 
 
 class TestPyLogLevel:
@@ -59,3 +59,27 @@ class TestPyLog:
             _ = log[4]
         with pytest.raises(IndexError, match="out of range"):
             _ = log[-1]
+
+
+class TestFormatLog:
+    """Layer 1 — ``format_log`` UTF-8 resilience and epoch-zero formatting tests."""
+
+    def test_format_log_epoch_zero_timestamp(self):
+        """``timestamp_ns == 0`` formats explicitly as Unix epoch, not current wall clock."""
+        log = PyLog(0, b"worker", PyLogLevel.INFO, b"epoch")
+        formatted = format_log(
+            log, "%(asctime)s [%(levelname)s] %(name)s - %(message)s"
+        )
+        assert formatted == "1970-01-01T00:00:00.000Z [INFO] worker - epoch"
+
+    @pytest.mark.parametrize("wrap", [bytes, memoryview])
+    def test_format_log_replaces_non_utf8_bytes(self, wrap):
+        """Invalid UTF-8 bytes in name or message decode with U+FFFD replacement."""
+        log = PyLog(
+            1_000_000_000,
+            wrap(b"bad\xffname"),
+            PyLogLevel.WARNING,
+            wrap(b"ok-\xfe\xff-tail"),
+        )
+        formatted = format_log(log, "%(name)s:%(message)s")
+        assert formatted == "bad\ufffdname:ok-\ufffd\ufffd-tail"

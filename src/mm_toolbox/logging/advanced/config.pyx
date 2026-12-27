@@ -10,6 +10,7 @@ import secrets
 
 from mm_toolbox.logging.advanced.pylog import PyLogLevel
 from libc.math cimport isfinite
+from libc.stdint cimport int64_t
 from mm_toolbox.logging.advanced.log cimport CLogLevel
 
 
@@ -36,14 +37,14 @@ def _producer_ring_count(config):
 
 cdef class LoggerConfig:
     def __cinit__(
-        self, 
+        self,
         object base_level=None,
         bint do_stdout=False,
-        str str_format="%(asctime)s [%(levelname)s] %(name)s - %(message)s", 
-        str path=None, 
+        str str_format not None="%(asctime)s [%(levelname)s] %(name)s - %(message)s",
+        str path=None,
         double flush_interval_s=1.0,
         bint emit_internal=False,
-        int shm_capacity_bytes=67108864,
+        int64_t shm_capacity_bytes=67108864,
         int max_batch_messages=10000,
         int max_batch_bytes=1048576,
     ):
@@ -69,9 +70,18 @@ cdef class LoggerConfig:
         self.base_level = self.set_base_level_to_clog_level(base_level)
         self.do_stdout = do_stdout
 
-        self.str_format = str_format
         if "%(message)s" not in str_format:
             raise ValueError("Format string must contain at least the '%(message)s' placeholder")
+        try:
+            _ = str_format % {
+                "asctime": "",
+                "name": "",
+                "levelname": "",
+                "message": "",
+            }
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid format string {str_format!r}: {exc}") from exc
+        self.str_format = str_format
         
         if path is None:
             path = _get_default_shm_path()
@@ -97,6 +107,8 @@ cdef class LoggerConfig:
 
     cdef inline CLogLevel set_base_level_to_clog_level(self, object level):
         """Maps a PyLogLevel to a CLogLevel."""
+        if isinstance(level, bool) or not isinstance(level, int):
+            raise ValueError(f"Unknown base log level: {level}")
         if level == PyLogLevel.TRACE:
             return CLogLevel.TRACE
         elif level == PyLogLevel.DEBUG:

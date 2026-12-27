@@ -23,10 +23,13 @@ class DiscordLogHandler(BaseLogHandler):
         """
         super().__init__()
 
-        if not webhook.startswith("https://discord.com/api/webhooks/"):
+        if (
+            not isinstance(webhook, str)
+            or not webhook.startswith("https://discord.com/api/webhooks/")
+            or len(webhook) == len("https://discord.com/api/webhooks/")
+        ):
             raise ValueError(
-                f"Invalid webhook format; expected "
-                f"'https://discord.com/api/webhooks/*' but got {webhook}"
+                "Invalid webhook format; expected 'https://discord.com/api/webhooks/*'"
             )
 
         self.url = webhook

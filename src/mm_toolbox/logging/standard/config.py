@@ -26,6 +26,13 @@ WARNING_LEVEL: Final = LogLevel.WARNING.value
 ERROR_LEVEL: Final = LogLevel.ERROR.value
 
 
+def _validate_log_level(level: object) -> LogLevel:
+    """Validate that *level* is a LogLevel/int (excluding bool and floats)."""
+    if isinstance(level, bool) or not isinstance(level, int):
+        raise ValueError(f"Unknown base log level: {level!r}")
+    return LogLevel(level)
+
+
 class LoggerConfig:
     """Configuration for standard logger."""
 
@@ -64,7 +71,8 @@ class LoggerConfig:
         Raises:
             ValueError: If flush_interval_s <= 0 when flush_on_interval is True.
             ValueError: If flush_size_threshold <= 0 when flush_on_size is True.
-            ValueError: If str_format does not contain '%(message)s' placeholder.
+            ValueError: If str_format does not contain '%(message)s' placeholder
+                or has invalid format syntax/placeholders.
 
         """
         self.base_level = base_level
@@ -87,9 +95,22 @@ class LoggerConfig:
                 f"Invalid flush interval; expected >0 but got {self.flush_interval_s}"
             )
 
-        self.str_format = str_format
-        if "%(message)s" not in self.str_format:
+        if not isinstance(str_format, str):
+            raise TypeError(
+                f"Invalid format string type; expected str but got {type(str_format).__name__}"
+            )
+        if "%(message)s" not in str_format:
             raise ValueError("Format string must contain '%(message)s' placeholder")
+        try:
+            _ = str_format % {
+                "asctime": "",
+                "name": "",
+                "levelname": "",
+                "message": "",
+            }
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid format string {str_format!r}: {exc}") from exc
+        self.str_format = str_format
 
     @property
     def base_level(self) -> LogLevel:
@@ -101,6 +122,6 @@ class LoggerConfig:
 
     def set_base_level(self, level: LogLevel) -> None:
         """Change severity and rebuild its integer cache for all sharing loggers."""
-        validated = LogLevel(level)
+        validated = _validate_log_level(level)
         self._base_level = validated
         self._base_level_value: int = validated.value

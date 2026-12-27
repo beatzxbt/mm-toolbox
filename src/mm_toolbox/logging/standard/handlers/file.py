@@ -5,6 +5,7 @@ creating parent directories and the file itself on first open.
 """
 
 import os
+from typing import TextIO
 
 from mm_toolbox.logging._remote import SHUTDOWN_TIMEOUT_S
 from mm_toolbox.logging.standard.handlers.base import BaseLogHandler
@@ -36,21 +37,30 @@ class FileLogHandler(BaseLogHandler):
 
         self.filepath = filepath
         self._create = create
-        self._file = None
+        self._file: TextIO | None = None
 
     def open(self) -> None:
         """Open the file for appending. Called by Logger."""
-        super().open()
+        if self._file is not None and not self._file.closed:
+            super().open()
+            return
 
         if self._create:
             directory = os.path.dirname(self.filepath)
-            if directory and not os.path.exists(directory):
+            if directory:
                 os.makedirs(directory, exist_ok=True)
-            if not os.path.exists(self.filepath):
-                with open(self.filepath, "w"):
-                    pass
+        elif not os.path.exists(self.filepath):
+            raise FileNotFoundError(
+                f"Target file does not exist and create=False: {self.filepath}"
+            )
 
-        self._file = open(self.filepath, "a")
+        file = open(self.filepath, "a", encoding="utf-8")
+        try:
+            super().open()
+        except Exception:
+            file.close()
+            raise
+        self._file = file
 
     def push(self, buffer: list[str]) -> None:
         """Append buffered messages to the file.
@@ -58,9 +68,16 @@ class FileLogHandler(BaseLogHandler):
         Args:
             buffer (list[str]): List of formatted log messages.
 
+        Raises:
+            RuntimeError: If the handler is not open or has been closed.
+
         """
-        if self._file is None or not buffer:
+        if not buffer:
             return
+        if self._file is None or self._file.closed:
+            raise RuntimeError(
+                "handler is closed" if self._delivery_closed else "handler is not open"
+            )
         self._file.write("\n".join(buffer) + "\n")
         self._file.flush()
 

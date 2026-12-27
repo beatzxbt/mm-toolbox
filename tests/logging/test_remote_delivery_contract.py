@@ -203,6 +203,18 @@ def test_http_date_uses_fractional_internal_wall_clock(monkeypatch):
         ("broken", b'{"retry_after":1.25}', 1.25),
         (None, b'{"retry_after":0}', 0.0),
         (None, b'{"retry_after":true}', None),
+        (
+            None,
+            b'{"ok":false,"error_code":429,"parameters":{"retry_after":35}}',
+            35.0,
+        ),
+        (
+            None,
+            b'{"retry_after":2.5,"parameters":{"retry_after":35}}',
+            2.5,
+        ),
+        (None, b'{"parameters":{"retry_after":true}}', None),
+        (None, b'{"parameters":"invalid"}', None),
         ("nan", b"", None),
         ("inf", b"", None),
         (None, b'{"retry_after":"inf"}', None),
@@ -215,11 +227,151 @@ def test_retry_after_protocol_values(header, body, expected):
     assert remote.retry_after_seconds(header, body) == expected
 
 
+def test_naive_asctime_http_date_interpreted_as_utc_under_non_utc_tz(monkeypatch):
+    import os
+    import time
+
+    now = (
+        int(datetime(2026, 11, 3, 12, 0, tzinfo=UTC).timestamp()) * 1_000_000_000
+        + 250_000_000
+    )
+    monkeypatch.setattr(remote, "time_ns", lambda: now)
+    old_tz = os.environ.get("TZ")
+    try:
+        os.environ["TZ"] = "America/New_York"
+        if hasattr(time, "tzset"):
+            time.tzset()
+        assert remote.retry_after_seconds("Tue Nov  3 12:00:01 2026") == 0.75
+        assert remote.retry_after_seconds("Tue Nov  3 11:59:59 2026") == 0.0
+    finally:
+        if old_tz is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = old_tz
+        if hasattr(time, "tzset"):
+            time.tzset()
+
+
+@pytest.mark.asyncio
+async def test_telegram_nested_retry_after_enforced_in_post():
+    body = b'{"ok":false,"error_code":429,"parameters":{"retry_after":60}}'
+    session = _Session([_Response(429, {}, body)])
+    with pytest.raises(RuntimeError, match="exceeds the remaining delivery budget"):
+        await remote.post_json_with_retries(
+            session, "https://unused", {}, headers={}, limiter=None, service="Telegram"
+        )
+    assert len(session.calls) == 1
+
+
+@pytest.mark.parametrize("header_name", ["retry-after", "RETRY-AFTER", "ReTrY-aFtEr"])
+@pytest.mark.asyncio
+async def test_case_insensitive_retry_after_header(header_name):
+    session = _Session([_Response(429, {header_name: "60"}, b"{}")])
+    with pytest.raises(RuntimeError, match="exceeds the remaining delivery budget"):
+        await remote.post_json_with_retries(
+            session, "https://unused", {}, headers={}, limiter=None, service="test"
+        )
+    assert len(session.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "url,secret",
+    [
+        (
+            "https://discord.com/api/webhooks/123456789/SUPER_SECRET_DISCORD_TOKEN",
+            "SUPER_SECRET_DISCORD_TOKEN",
+        ),
+        (
+            "https://api.telegram.org/bot987654321:SUPER_SECRET_TG_TOKEN/sendMessage",
+            "987654321:SUPER_SECRET_TG_TOKEN",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_client_error_redacts_secrets_and_cause(url, secret, monkeypatch):
+    import traceback
+
+    sleep = AsyncMock()
+    monkeypatch.setattr(remote.asyncio, "sleep", sleep)
+    err = aiohttp.ClientConnectionError(f"Cannot connect to {url}")
+    session = _Session([err, err, err])
+    with pytest.raises(aiohttp.ClientError) as exc_info:
+        await remote.post_json_with_retries(
+            session, url, {}, headers={}, limiter=None, service="test"
+        )
+    rendered = "".join(
+        traceback.format_exception(
+            type(exc_info.value), exc_info.value, exc_info.value.__traceback__
+        )
+    )
+    assert secret not in str(exc_info.value)
+    assert secret not in rendered
+    assert "[REDACTED]" in str(exc_info.value)
+    assert exc_info.value.__cause__ is None
+
+
+@pytest.mark.asyncio
+async def test_error_response_body_read_is_bounded():
+    from aiohttp.base_protocol import BaseProtocol
+
+    loop = asyncio.get_running_loop()
+    reader = aiohttp.StreamReader(BaseProtocol(loop), limit=2**20, loop=loop)
+    reader.feed_data(b"x" * (remote.MAX_ERROR_BODY_BYTES + 50_000))
+    reader.feed_eof()
+
+    class _StreamResponse(_Response):
+        def __init__(self):
+            super().__init__(status=500)
+            self.content = reader
+
+    stream_body = await remote._read_bounded_body(_StreamResponse())
+    assert len(stream_body) == remote.MAX_ERROR_BODY_BYTES
+
+    fallback_body = await remote._read_bounded_body(
+        _Response(status=500, body=b"y" * (remote.MAX_ERROR_BODY_BYTES + 10_000))
+    )
+    assert len(fallback_body) == remote.MAX_ERROR_BODY_BYTES
+
+
+@pytest.mark.asyncio
+async def test_final_attempt_timeout_error_has_normalized_message(monkeypatch):
+    sleep = AsyncMock()
+    monkeypatch.setattr(remote.asyncio, "sleep", sleep)
+    session = _Session([TimeoutError(), TimeoutError(), TimeoutError()])
+    with pytest.raises(TimeoutError, match="test delivery timed out"):
+        await remote.post_json_with_retries(
+            session, "https://unused", {}, headers={}, limiter=None, service="test"
+        )
+    assert len(session.calls) == 3
+
+    # Also verify budget-exhausted TimeoutError on final attempt
+    clock = iter(
+        [
+            0,
+            0,
+            1_000_000_000,
+            1_000_000_000,
+            2_000_000_000,
+            2_000_000_000,
+            11_000_000_000,
+        ]
+    )
+    monkeypatch.setattr(remote, "time_monotonic_ns", lambda: next(clock))
+    session2 = _Session([TimeoutError(), TimeoutError(), TimeoutError()])
+    with pytest.raises(TimeoutError, match="10-second budget"):
+        await remote.post_json_with_retries(
+            session2, "https://unused", {}, headers={}, limiter=None, service="test"
+        )
+
+
 @pytest.mark.parametrize(
     "messages,limit,expected",
     [
         ([], 5, []),
         ([""], 5, []),
+        (["", ""], 5, []),
+        (["   ", "\t"], 5, []),
+        (["abc", "   "], 3, ["abc"]),
         (["abc", "d"], 5, ["abc\nd"]),
         (["abc", "de"], 5, ["abc", "de"]),
         (["abcdefghijk"], 5, ["abcde", "fghij", "k"]),

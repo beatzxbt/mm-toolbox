@@ -1,15 +1,16 @@
+from libc.stdint cimport int64_t
 from mm_toolbox.logging.advanced.log cimport CLogLevel
 
 cdef class LoggerConfig:
     cdef:
-        public CLogLevel    base_level
-        public bint         do_stdout
-        public str          str_format
-        public str          path
-        public double       flush_interval_s
-        public bint         emit_internal
-        public int          shm_capacity_bytes
-        public int          max_batch_messages
-        public int          max_batch_bytes
+        readonly CLogLevel  base_level
+        readonly bint       do_stdout
+        readonly str        str_format
+        readonly str        path
+        readonly double     flush_interval_s
+        readonly bint       emit_internal
+        readonly int64_t    shm_capacity_bytes
+        readonly int        max_batch_messages
+        readonly int        max_batch_bytes
 
     cdef inline CLogLevel set_base_level_to_clog_level(self, object level)

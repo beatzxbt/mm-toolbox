@@ -23,8 +23,22 @@ class TelegramLogHandler(BaseLogHandler):
             bot_token (str): The Telegram bot token for authorization.
             chat_id (str): The ID of the Telegram chat to receive messages.
 
+        Raises:
+            ValueError: If ``bot_token`` or ``chat_id`` is invalid.
+
         """
         super().__init__()
+        if (
+            not isinstance(bot_token, str)
+            or not bot_token
+            or any(ch.isspace() for ch in bot_token)
+            or "/" in bot_token
+        ):
+            raise ValueError(
+                "Invalid bot_token; expected a non-empty string without whitespace or '/'"
+            )
+        if not isinstance(chat_id, str) or not chat_id.strip():
+            raise ValueError("Invalid chat_id; expected a non-empty string")
         self.chat_id = chat_id
         self.url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
         self.headers = {"Content-Type": "application/json"}
@@ -61,17 +75,28 @@ class TelegramLogHandler(BaseLogHandler):
             logs (list[PyLog]): Batch of log entries.
         """
         try:
+            if not logs:
+                return
+            if self._closed:
+                self._handle_exception(RuntimeError("handler is closed"), "push")
+                return
             chunks = chunk_messages(
                 (self.format_log(log) for log in logs), TELEGRAM_CHUNK_CHARS
             )
             for index, chunk in enumerate(chunks):
                 if self._submit_coro(self._post(chunk)) is None:
-                    self._handle_exception(
-                        OverflowError(
-                            f"delivery capacity reached; dropped {len(chunks) - index} Telegram chunks"
-                        ),
-                        "push",
-                    )
+                    if self._closed:
+                        self._handle_exception(
+                            RuntimeError("handler is closed"),
+                            "push",
+                        )
+                    else:
+                        self._handle_exception(
+                            OverflowError(
+                                f"delivery capacity reached; dropped {len(chunks) - index} Telegram chunks"
+                            ),
+                            "push",
+                        )
                     break
 
         except Exception as e:

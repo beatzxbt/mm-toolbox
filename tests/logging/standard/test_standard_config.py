@@ -55,6 +55,42 @@ class TestLoggerConfigValidation:
         with pytest.raises(ValueError):
             LoggerConfig(str_format="%(asctime)s - %(levelname)s")
 
+    @pytest.mark.parametrize(
+        "malformed_format",
+        [
+            "%(message)s %(unknown)s",
+            "%(message)s %d",
+            "%(message)s %(levelname)d",
+            "%(message)s %",
+            "%(message)s %(asctime)",
+        ],
+    )
+    def test_malformed_format_string_raises(self, malformed_format: str) -> None:
+        """Given malformed format placeholders or syntax, construction raises ValueError."""
+        with pytest.raises(ValueError):
+            LoggerConfig(str_format=malformed_format)
+
+    @pytest.mark.parametrize("bad_type_format", [None, 123])
+    def test_non_string_format_raises(self, bad_type_format: object) -> None:
+        """Given a non-string format, construction raises TypeError."""
+        with pytest.raises(TypeError):
+            LoggerConfig(str_format=bad_type_format)  # ty: ignore[invalid-argument-type]
+
+    @pytest.mark.parametrize(
+        "invalid_level",
+        [True, False, 0.0, 1.0, 2.0, 2.5, "INFO", -1, 5, 255],
+    )
+    def test_invalid_base_level_rejected(self, invalid_level: object) -> None:
+        """Booleans, floats, strings, and out-of-range ints are rejected for base_level."""
+        with pytest.raises(ValueError):
+            LoggerConfig(base_level=invalid_level)  # ty: ignore[invalid-argument-type]
+
+        cfg = LoggerConfig()
+        with pytest.raises(ValueError):
+            cfg.base_level = invalid_level  # ty: ignore[invalid-assignment]
+        with pytest.raises(ValueError):
+            cfg.set_base_level(invalid_level)  # ty: ignore[invalid-argument-type]
+
     def test_custom_format_with_all_placeholders(self) -> None:
         """Given a format string with all required placeholders, construction succeeds."""
         fmt = "%(asctime)s | %(levelname)s | %(name)s | %(message)s"

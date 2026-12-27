@@ -22,6 +22,9 @@ cdef class WorkerLogger:
         object          _stop_event
         object          _timed_operations_thread
         object          _batch_lock
+        object          _shutdown_lock
+        object          _shutdown_done
+        bint            _shutdown_started
         object          _rejected_messages
         object          _transport_errors
         object          _overwritten_batches

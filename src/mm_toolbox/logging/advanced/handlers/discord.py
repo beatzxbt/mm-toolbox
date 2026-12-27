@@ -27,10 +27,13 @@ class DiscordLogHandler(BaseLogHandler):
 
         """
         super().__init__()
-        if not webhook.startswith("https://discord.com/api/webhooks/"):
+        if (
+            not isinstance(webhook, str)
+            or not webhook.startswith("https://discord.com/api/webhooks/")
+            or len(webhook) == len("https://discord.com/api/webhooks/")
+        ):
             raise ValueError(
-                f"Invalid webhook format; expected "
-                f"'https://discord.com/api/webhooks/*' but got {webhook}"
+                "Invalid webhook format; expected 'https://discord.com/api/webhooks/*'"
             )
 
         self.url = webhook
@@ -61,17 +64,28 @@ class DiscordLogHandler(BaseLogHandler):
             logs (list[PyLog]): Batch of log entries.
         """
         try:
+            if not logs:
+                return
+            if self._closed:
+                self._handle_exception(RuntimeError("handler is closed"), "push")
+                return
             chunks = chunk_messages(
                 (self.format_log(log) for log in logs), DISCORD_CHUNK_CHARS
             )
             for index, chunk in enumerate(chunks):
                 if self._submit_coro(self._post(chunk)) is None:
-                    self._handle_exception(
-                        OverflowError(
-                            f"delivery capacity reached; dropped {len(chunks) - index} Discord chunks"
-                        ),
-                        "push",
-                    )
+                    if self._closed:
+                        self._handle_exception(
+                            RuntimeError("handler is closed"),
+                            "push",
+                        )
+                    else:
+                        self._handle_exception(
+                            OverflowError(
+                                f"delivery capacity reached; dropped {len(chunks) - index} Discord chunks"
+                            ),
+                            "push",
+                        )
                     break
 
         except Exception as e:

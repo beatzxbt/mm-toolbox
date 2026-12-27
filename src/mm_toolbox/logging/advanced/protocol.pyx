@@ -21,8 +21,11 @@ cdef class BinaryWriter:
             initial_capacity (u32): Starting buffer size in bytes.
 
         Raises:
+            ValueError: If ``initial_capacity`` is zero.
             MemoryError: If the backing buffer cannot be allocated.
         """
+        if initial_capacity == 0:
+            raise ValueError("initial_capacity must be positive")
         self._capacity = initial_capacity
         self._buffer = <unsigned char*>malloc(initial_capacity * sizeof(unsigned char))
         if not self._buffer:
@@ -50,9 +53,12 @@ cdef class BinaryWriter:
             raise ValueError("Buffer size would overflow u32")
         
         if self._pos + needed > self._capacity:
-            new_size = max(self._capacity * 2, self._pos + needed)
+            if self._capacity > <u32>(0xFFFFFFFF) // 2:
+                new_size = self._pos + needed
+            else:
+                new_size = max(self._capacity * 2, self._pos + needed)
             # Check for overflow in new_size calculation
-            if new_size < self._capacity or new_size < needed:
+            if new_size < self._pos + needed:
                 raise ValueError("Buffer capacity overflow")
             new_buffer = <unsigned char*>realloc(
                 self._buffer, new_size * sizeof(unsigned char)
@@ -77,7 +83,7 @@ cdef class BinaryWriter:
             value (u8): Value to write.
         """
         self._ensure_capacity(1)
-        (<u8*>&self._buffer[self._pos])[0] = value
+        self._buffer[self._pos] = value
         self._pos += 1
     
     cdef void write_u16(self, u16 value):
@@ -87,7 +93,7 @@ cdef class BinaryWriter:
             value (u16): Value to write.
         """
         self._ensure_capacity(2)
-        (<u16*>&self._buffer[self._pos])[0] = value
+        memcpy(&self._buffer[self._pos], &value, sizeof(u16))
         self._pos += 2
     
     cdef void write_u32(self, u32 value):
@@ -97,7 +103,7 @@ cdef class BinaryWriter:
             value (u32): Value to write.
         """
         self._ensure_capacity(4)
-        (<u32*>&self._buffer[self._pos])[0] = value
+        memcpy(&self._buffer[self._pos], &value, sizeof(u32))
         self._pos += 4
     
     cdef void write_u64(self, u64 value):
@@ -107,7 +113,7 @@ cdef class BinaryWriter:
             value (u64): Value to write.
         """
         self._ensure_capacity(8)
-        (<u64*>&self._buffer[self._pos])[0] = value
+        memcpy(&self._buffer[self._pos], &value, sizeof(u64))
         self._pos += 8
     
     cdef void write_chars(self, unsigned char* data, u32 length):
@@ -117,6 +123,8 @@ cdef class BinaryWriter:
             data (unsigned char*): Source pointer.
             length (u32): Number of bytes to copy.
         """
+        if length == 0:
+            return
         self._ensure_capacity(length)
         memcpy(&self._buffer[self._pos], data, length)
         self._pos += length
@@ -139,15 +147,18 @@ cdef class BinaryWriter:
 cdef class BinaryReader:
     """Fast, type-safe binary deserializer."""
     
-    def __cinit__(self, bytes buffer):
+    def __cinit__(self, bytes buffer not None):
         """Initialize the binary deserializer.
 
         Args:
             buffer (bytes): Byte string to read from.
         """
+        cdef Py_ssize_t buf_len = len(buffer)
+        if buf_len > <Py_ssize_t>0xFFFFFFFF:
+            raise ValueError("Buffer length exceeds u32 maximum")
         self._buffer = buffer
         self._buf_view = buffer
-        self._len = len(buffer)
+        self._len = <u32>buf_len
         self._pos = 0
     
     cdef u8 read_u8(self):
@@ -160,7 +171,7 @@ cdef class BinaryReader:
             ValueError: On buffer underrun.
         """
         cdef u8 value
-        if self._pos + 1 > self._len:
+        if self._len - self._pos < 1:
             raise ValueError("Buffer underrun reading u8")
         value = <u8>self._buf_view[self._pos]
         self._pos += 1
@@ -176,7 +187,7 @@ cdef class BinaryReader:
             ValueError: On buffer underrun.
         """
         cdef u16 value
-        if self._pos + 2 > self._len:
+        if self._len - self._pos < 2:
             raise ValueError("Buffer underrun reading u16")
         memcpy(&value, &self._buf_view[self._pos], sizeof(u16))
         self._pos += 2
@@ -192,7 +203,7 @@ cdef class BinaryReader:
             ValueError: On buffer underrun.
         """
         cdef u32 value
-        if self._pos + 4 > self._len:
+        if self._len - self._pos < 4:
             raise ValueError("Buffer underrun reading u32")
         memcpy(&value, &self._buf_view[self._pos], sizeof(u32))
         self._pos += 4
@@ -208,7 +219,7 @@ cdef class BinaryReader:
             ValueError: On buffer underrun.
         """
         cdef u64 value
-        if self._pos + 8 > self._len:
+        if self._len - self._pos < 8:
             raise ValueError("Buffer underrun reading u64")
         memcpy(&value, &self._buf_view[self._pos], sizeof(u64))
         self._pos += 8

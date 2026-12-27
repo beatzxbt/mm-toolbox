@@ -10,12 +10,12 @@ from __future__ import annotations
 
 import multiprocessing
 import struct
-import time
 
 import pytest
 
 from mm_toolbox.logging.advanced.config import LoggerConfig
 from mm_toolbox.logging.advanced.handlers.base import BaseLogHandler
+from mm_toolbox.logging.advanced.handlers.file import FileLogHandler
 from mm_toolbox.logging.advanced.master import MasterLogger
 from mm_toolbox.logging.advanced.pylog import PyLog, PyLogLevel
 from mm_toolbox.logging.advanced.worker import WorkerLogger
@@ -26,7 +26,7 @@ class CaptureHandler(BaseLogHandler):
 
     def __init__(self):
         super().__init__()
-        self.logs = []
+        self.logs: list[PyLog] = []
 
     def push(self, logs: list[PyLog]) -> None:
         """Append the entire batch to an internal list.
@@ -47,9 +47,11 @@ def _protocol_worker(path: str, name: str, messages: list[bytes]) -> None:
     """
     config = LoggerConfig(path=path)
     logger = WorkerLogger(config=config, name=name)
-    for msg in messages:
-        logger.info(msg_bytes=msg)
-    logger.shutdown()
+    try:
+        for msg in messages:
+            logger.info(msg_bytes=msg)
+    finally:
+        logger.shutdown()
 
 
 class TestProtocolIndirect:
@@ -61,18 +63,18 @@ class TestProtocolIndirect:
         config = LoggerConfig(path=path)
         handler = CaptureHandler()
         master = MasterLogger(config=config, log_handlers=[handler])
-        handler.add_primary_config(config)
+        worker = None
+        try:
+            worker = WorkerLogger(config=config, name="TEST")
+            worker.info(msg_bytes=b"hello world")
+        finally:
+            if worker is not None:
+                worker.shutdown()
+            master.shutdown()
 
-        logger = WorkerLogger(config=config, name="TEST")
-        logger.info(msg_bytes=b"hello world")
-        logger.shutdown()
-
-        time.sleep(0.1)
-        master.shutdown()
-
-        assert len(handler.logs) >= 1
+        assert len(handler.logs) == 1
         assert handler.logs[0].name == b"TEST"
-        assert handler.logs[0].message == b"hello world"
+        assert bytes(handler.logs[0].message) == b"hello world"
         assert handler.logs[0].level == PyLogLevel.INFO
 
     def test_protocol_multiple_messages(self, tmp_path):
@@ -81,20 +83,19 @@ class TestProtocolIndirect:
         config = LoggerConfig(path=path, max_batch_messages=10)
         handler = CaptureHandler()
         master = MasterLogger(config=config, log_handlers=[handler])
-        handler.add_primary_config(config)
-
-        logger = WorkerLogger(config=config, name="BATCH")
+        worker = None
         messages = [f"message_{i}".encode() for i in range(25)]
-        for msg in messages:
-            logger.info(msg_bytes=msg)
-        logger.shutdown()
+        try:
+            worker = WorkerLogger(config=config, name="BATCH")
+            for msg in messages:
+                worker.info(msg_bytes=msg)
+        finally:
+            if worker is not None:
+                worker.shutdown()
+            master.shutdown()
 
-        time.sleep(0.2)
-        master.shutdown()
-
-        received_messages = [log.message for log in handler.logs]
-        for msg in messages:
-            assert msg in received_messages
+        received_messages = [bytes(log.message) for log in handler.logs]
+        assert received_messages == messages
 
     def test_protocol_binary_payload(self, tmp_path):
         """Given payloads with null bytes, high bytes, and mixed content, they survive round-trip intact."""
@@ -102,10 +103,7 @@ class TestProtocolIndirect:
         config = LoggerConfig(path=path)
         handler = CaptureHandler()
         master = MasterLogger(config=config, log_handlers=[handler])
-        handler.add_primary_config(config)
-
-        logger = WorkerLogger(config=config, name="BINARY")
-
+        worker = None
         payloads = [
             b"\x00\x01\x02\x03",
             b"\xff\xfe\xfd\xfc",
@@ -113,17 +111,17 @@ class TestProtocolIndirect:
             b"\xff" * 100,
             b"mixed\x00null\xffhigh",
         ]
+        try:
+            worker = WorkerLogger(config=config, name="BINARY")
+            for payload in payloads:
+                worker.info(msg_bytes=payload)
+        finally:
+            if worker is not None:
+                worker.shutdown()
+            master.shutdown()
 
-        for payload in payloads:
-            logger.info(msg_bytes=payload)
-        logger.shutdown()
-
-        time.sleep(0.1)
-        master.shutdown()
-
-        received = {log.message for log in handler.logs}
-        for payload in payloads:
-            assert payload in received
+        received = [bytes(log.message) for log in handler.logs]
+        assert received == payloads
 
     def test_protocol_multiprocess(self, tmp_path):
         """Given a separate process emitting 10 messages, the master receives all of them."""
@@ -131,24 +129,23 @@ class TestProtocolIndirect:
         config = LoggerConfig(path=path)
         handler = CaptureHandler()
         master = MasterLogger(config=config, log_handlers=[handler])
-        handler.add_primary_config(config)
-
         messages = [f"proc_msg_{i}".encode() for i in range(10)]
         p = multiprocessing.Process(
             target=_protocol_worker,
             args=(path, "MPWORKER", messages),
         )
-        p.start()
-        p.join(timeout=10.0)
+        try:
+            p.start()
+            p.join(timeout=10.0)
+            assert p.exitcode == 0
+        finally:
+            if p.is_alive():
+                p.terminate()
+                p.join(timeout=2.0)
+            master.shutdown()
 
-        assert p.exitcode == 0
-
-        time.sleep(0.1)
-        master.shutdown()
-
-        received = [log.message for log in handler.logs]
-        for msg in messages:
-            assert msg in received
+        received = [bytes(log.message) for log in handler.logs]
+        assert received == messages
 
     def test_protocol_empty_message(self, tmp_path):
         """Given an empty byte string, the master receives a log with an empty message."""
@@ -156,17 +153,17 @@ class TestProtocolIndirect:
         config = LoggerConfig(path=path)
         handler = CaptureHandler()
         master = MasterLogger(config=config, log_handlers=[handler])
-        handler.add_primary_config(config)
+        worker = None
+        try:
+            worker = WorkerLogger(config=config, name="EMPTY")
+            worker.info(msg_bytes=b"")
+        finally:
+            if worker is not None:
+                worker.shutdown()
+            master.shutdown()
 
-        logger = WorkerLogger(config=config, name="EMPTY")
-        logger.info(msg_bytes=b"")
-        logger.shutdown()
-
-        time.sleep(0.1)
-        master.shutdown()
-
-        assert len(handler.logs) >= 1
-        assert handler.logs[0].message == b""
+        assert len(handler.logs) == 1
+        assert bytes(handler.logs[0].message) == b""
 
     def test_protocol_large_message(self, tmp_path):
         """Given a 1 MB payload, the master receives it without truncation or corruption."""
@@ -174,18 +171,18 @@ class TestProtocolIndirect:
         config = LoggerConfig(path=path, max_batch_bytes=2 * 1024 * 1024)
         handler = CaptureHandler()
         master = MasterLogger(config=config, log_handlers=[handler])
-        handler.add_primary_config(config)
-
-        logger = WorkerLogger(config=config, name="LARGE")
+        worker = None
         large_msg = b"X" * (1024 * 1024)
-        logger.info(msg_bytes=large_msg)
-        logger.shutdown()
+        try:
+            worker = WorkerLogger(config=config, name="LARGE")
+            worker.info(msg_bytes=large_msg)
+        finally:
+            if worker is not None:
+                worker.shutdown()
+            master.shutdown()
 
-        time.sleep(0.5)
-        master.shutdown()
-
-        assert len(handler.logs) >= 1
-        assert handler.logs[0].message == large_msg
+        assert len(handler.logs) == 1
+        assert bytes(handler.logs[0].message) == large_msg
 
     def test_protocol_unicode_name(self, tmp_path):
         """Given a unicode worker name, it is UTF-8 encoded and decoded correctly."""
@@ -193,18 +190,40 @@ class TestProtocolIndirect:
         config = LoggerConfig(path=path)
         handler = CaptureHandler()
         master = MasterLogger(config=config, log_handlers=[handler])
-        handler.add_primary_config(config)
-
+        worker = None
         name = "\u6d4b\u8bd5\u5de5\u4eba"  # "Test worker" in Chinese
-        logger = WorkerLogger(config=config, name=name)
-        logger.info(msg_bytes=b"test")
-        logger.shutdown()
+        try:
+            worker = WorkerLogger(config=config, name=name)
+            worker.info(msg_bytes=b"test")
+        finally:
+            if worker is not None:
+                worker.shutdown()
+            master.shutdown()
 
-        time.sleep(0.1)
-        master.shutdown()
-
-        assert len(handler.logs) >= 1
+        assert len(handler.logs) == 1
         assert handler.logs[0].name == name.encode("utf-8")
+        assert bytes(handler.logs[0].message) == b"test"
+
+    def test_non_utf8_record_does_not_drop_valid_records_in_batch(self, tmp_path):
+        """A single invalid UTF-8 log record in a batch is replaced without dropping peers."""
+        log_file = tmp_path / "utf8_batch.txt"
+        path = str(tmp_path / "utf8_batch.shm")
+        config = LoggerConfig(path=path, str_format="%(name)s:%(message)s")
+        file_handler = FileLogHandler(str(log_file), create=True)
+        master = MasterLogger(config=config, log_handlers=[file_handler])
+        worker = None
+        try:
+            worker = WorkerLogger(config=config, name="W")
+            worker.info(b"first-valid")
+            worker.info(b"bad-\xff\xfe-bytes")
+            worker.info(b"last-valid")
+        finally:
+            if worker is not None:
+                worker.shutdown()
+            master.shutdown()
+
+        lines = log_file.read_text(encoding="utf-8").splitlines()
+        assert lines == ["W:first-valid", "W:bad-\ufffd\ufffd-bytes", "W:last-valid"]
 
 
 class TestProtocolDecodeErrors:
@@ -215,16 +234,18 @@ class TestProtocolDecodeErrors:
     """
 
     @pytest.fixture
-    def master(self):
+    def master(self, tmp_path):
         """Yield a running MasterLogger with no handlers.
 
         Yields:
             MasterLogger: Configured master instance.
         """
-        config = LoggerConfig(path="/tmp/test_decode_errors.shm")
+        config = LoggerConfig(path=str(tmp_path / "test_decode_errors.shm"))
         master = MasterLogger(config=config, log_handlers=[])
-        yield master
-        master.shutdown()
+        try:
+            yield master
+        finally:
+            master.shutdown()
 
     def test_empty_bytes(self, master):
         """Given empty bytes, ``_decode_worker_message`` raises on missing u8."""
@@ -290,6 +311,47 @@ class TestProtocolDecodeErrors:
         with pytest.raises(ValueError, match="Buffer underrun reading log message"):
             master._decode_worker_message(msg)
 
+    def test_systematic_byte_offset_truncation_and_length_fuzzing(self, master):
+        """Every byte truncation and u32 overflow mutation of a multi-record frame raises ValueError."""
+        worker_name = "worker-\u2603".encode("utf-8")
+        body = (
+            struct.pack("<I", len(worker_name))
+            + worker_name
+            + struct.pack("<I", 2)
+            + struct.pack("<QBI", 100, 2, 0)
+            + struct.pack("<QBI", 200, 4, 5)
+            + b"hello"
+        )
+        frame = struct.pack("<BQI", 0, 999, len(body)) + body
+
+        # Valid full frame decodes cleanly
+        decoded = master._decode_worker_message(frame)
+        assert len(decoded) == 2
+        assert bytes(decoded[0].message) == b""
+        assert bytes(decoded[1].message) == b"hello"
+
+        # Every prefix 0..len(frame)-1 must raise ValueError
+        for cutoff in range(len(frame)):
+            with pytest.raises(ValueError):
+                master._decode_worker_message(frame[:cutoff])
+
+        # Trailing bytes must raise ValueError
+        with pytest.raises(ValueError):
+            master._decode_worker_message(frame + b"\x00")
+
+        # Overflow u32 values at data_len (offset 9), worker_name_len (offset 13),
+        # num_logs (offset 17+len(worker_name)), and second message_len
+        name_len_off = 13
+        num_logs_off = 17 + len(worker_name)
+        msg2_len_off = num_logs_off + 4 + 13 + 9
+        for offset in (9, name_len_off, num_logs_off, msg2_len_off):
+            for bad_u32 in (0xFFFFFFFF, 0x80000000, 0x7FFFFFFF):
+                mutated = (
+                    frame[:offset] + struct.pack("<I", bad_u32) + frame[offset + 4 :]
+                )
+                with pytest.raises(ValueError):
+                    master._decode_worker_message(mutated)
+
 
 class TestProtocolBufferBoundaries:
     """Layer 2 — Buffer growth and boundary tests via worker/master integration."""
@@ -300,20 +362,19 @@ class TestProtocolBufferBoundaries:
         config = LoggerConfig(path=path, max_batch_messages=1000)
         handler = CaptureHandler()
         master = MasterLogger(config=config, log_handlers=[handler])
-        handler.add_primary_config(config)
-
-        logger = WorkerLogger(config=config, name="BATCH")
+        worker = None
         messages = [f"msg_{i}".encode() for i in range(1000)]
-        for msg in messages:
-            logger.info(msg_bytes=msg)
-        logger.shutdown()
+        try:
+            worker = WorkerLogger(config=config, name="BATCH")
+            for msg in messages:
+                worker.info(msg_bytes=msg)
+        finally:
+            if worker is not None:
+                worker.shutdown()
+            master.shutdown()
 
-        time.sleep(0.5)
-        master.shutdown()
-
-        received_messages = [log.message for log in handler.logs]
-        for msg in messages:
-            assert msg in received_messages
+        received_messages = [bytes(log.message) for log in handler.logs]
+        assert received_messages == messages
 
     def test_exact_batch_boundary(self, tmp_path):
         """Given messages that exactly hit the batch limit, flushing works correctly."""
@@ -321,21 +382,19 @@ class TestProtocolBufferBoundaries:
         config = LoggerConfig(path=path, max_batch_messages=5)
         handler = CaptureHandler()
         master = MasterLogger(config=config, log_handlers=[handler])
-        handler.add_primary_config(config)
-
-        logger = WorkerLogger(config=config, name="EXACT")
+        worker = None
         messages = [f"m{i}".encode() for i in range(15)]
-        for msg in messages:
-            logger.info(msg_bytes=msg)
-        logger.shutdown()
+        try:
+            worker = WorkerLogger(config=config, name="EXACT")
+            for msg in messages:
+                worker.info(msg_bytes=msg)
+        finally:
+            if worker is not None:
+                worker.shutdown()
+            master.shutdown()
 
-        time.sleep(0.2)
-        master.shutdown()
-
-        received_messages = [log.message for log in handler.logs]
-        assert len(received_messages) == 15
-        for msg in messages:
-            assert msg in received_messages
+        received_messages = [bytes(log.message) for log in handler.logs]
+        assert received_messages == messages
 
     def test_5_mb_message(self, tmp_path):
         """Given a 5 MB payload, the master receives it without truncation."""
@@ -343,18 +402,18 @@ class TestProtocolBufferBoundaries:
         config = LoggerConfig(path=path, max_batch_bytes=6 * 1024 * 1024)
         handler = CaptureHandler()
         master = MasterLogger(config=config, log_handlers=[handler])
-        handler.add_primary_config(config)
-
-        logger = WorkerLogger(config=config, name="HUGE")
+        worker = None
         huge_msg = b"Z" * (5 * 1024 * 1024)
-        logger.info(msg_bytes=huge_msg)
-        logger.shutdown()
+        try:
+            worker = WorkerLogger(config=config, name="HUGE")
+            worker.info(msg_bytes=huge_msg)
+        finally:
+            if worker is not None:
+                worker.shutdown()
+            master.shutdown()
 
-        time.sleep(1.0)
-        master.shutdown()
-
-        assert len(handler.logs) >= 1
-        assert handler.logs[0].message == huge_msg
+        assert len(handler.logs) == 1
+        assert bytes(handler.logs[0].message) == huge_msg
 
     def test_long_worker_name(self, tmp_path):
         """Given a very long worker name, encoding and decoding succeed."""
@@ -362,19 +421,19 @@ class TestProtocolBufferBoundaries:
         config = LoggerConfig(path=path)
         handler = CaptureHandler()
         master = MasterLogger(config=config, log_handlers=[handler])
-        handler.add_primary_config(config)
-
+        worker = None
         name = "A" * 4096
-        logger = WorkerLogger(config=config, name=name)
-        logger.info(msg_bytes=b"test")
-        logger.shutdown()
+        try:
+            worker = WorkerLogger(config=config, name=name)
+            worker.info(msg_bytes=b"test")
+        finally:
+            if worker is not None:
+                worker.shutdown()
+            master.shutdown()
 
-        time.sleep(0.2)
-        master.shutdown()
-
-        assert len(handler.logs) >= 1
+        assert len(handler.logs) == 1
         assert handler.logs[0].name == name.encode("utf-8")
-        assert handler.logs[0].message == b"test"
+        assert bytes(handler.logs[0].message) == b"test"
 
 
 def _single_log_frame(level: int = 2, msg_type: int = 0) -> bytes:
