@@ -1,7 +1,7 @@
 """Benchmarks AdvancedOrderbook performance with collected Binance data.
 
 Usage:
-    uv run python benchmarks/orderbook/benchmark_orderbook.py [--input FILE]
+    uv run python benchmarks/orderbook/benchmark_advanced_orderbook.py [--input FILE]
 
 Processes collected orderbook messages through AdvancedOrderbook and measures:
 - Per-operation latency (nanoseconds)
@@ -57,6 +57,7 @@ SNAPSHOT_SORTEDNESS: OrderbookSortedness = (
 class AdvancedOrderbookBenchmarkConfig(BaseBenchmarkConfig):
     """Configuration for AdvancedOrderbook benchmark run."""
 
+    num_operations: int = 0
     input_path: str = "benchmarks/orderbook/data/btcusdt_100k.jsonl"
     tick_size: float = 0.01
     lot_size: float = 0.001
@@ -434,13 +435,16 @@ class AdvancedOrderbookBenchmark(BenchmarkRunner[AdvancedOrderbookBenchmarkConfi
         self, operation: str, latency_ns: int, num_levels_consumed: int
     ) -> None:
         """Record one operation sample."""
-        metrics = self.stats.get_operation(operation)
+        stats = self._require_stats()
+        metrics = stats.get_operation(operation)
         if metrics is None:
-            metrics = self.stats.add_operation(operation)
+            metrics = stats.add_operation(operation)
         metrics.add_latency(latency_ns, num_levels_consumed=num_levels_consumed)
 
-    def _run_benchmark_suite(self, orderbook: AdvancedOrderbook) -> None:
+    def _run_benchmark_suite(self, subject: AdvancedOrderbook) -> None:
         """Run benchmark and populate shared BenchmarkStatistics."""
+        orderbook = subject
+        stats = self._require_stats()
         messages = self._load_messages()
 
         print(f"Loaded {len(messages)} messages")
@@ -448,48 +452,57 @@ class AdvancedOrderbookBenchmark(BenchmarkRunner[AdvancedOrderbookBenchmarkConfi
         print(f"Warmup: {self.config.warmup_operations} messages")
         print("Running benchmark...")
 
-        snapshot_processed = False
-        warmup_count = 0
-
+        snapshot_idx: int | None = None
         for idx, msg in enumerate(messages):
-            msg_type = msg["type"]
-            data = msg["data"]
-
-            if not snapshot_processed and msg_type == "snapshot":
+            if msg["type"] == "snapshot":
                 try:
-                    self._process_snapshot(orderbook, data)
+                    self._process_snapshot(orderbook, msg["data"])
                 except Exception as exc:
                     raise RuntimeError(
                         f"Failed to process initial snapshot at message {idx}: {exc}"
                     ) from exc
-                snapshot_processed = True
-                continue
+                snapshot_idx = idx
+                break
 
-            if warmup_count < self.config.warmup_operations:
-                try:
-                    if msg_type == "snapshot":
-                        self._process_snapshot(orderbook, data)
-                    elif msg_type == "delta":
-                        self._process_delta(orderbook, data)
-                    elif msg_type == "bbo":
-                        self._process_bbo(orderbook, data)
-                except Exception as exc:
-                    raise RuntimeError(
-                        f"Failed to process warmup message {idx} (type: {msg_type}): {exc}"
-                    ) from exc
-                warmup_count += 1
-                continue
+        if snapshot_idx is None:
+            raise RuntimeError("No initial snapshot message found in input data")
 
-            break
+        warmup_count = 0
+        start_idx = snapshot_idx + 1
+        for idx in range(snapshot_idx + 1, len(messages)):
+            if warmup_count >= self.config.warmup_operations:
+                start_idx = idx
+                break
 
-        start_idx = 1 + warmup_count
+            msg = messages[idx]
+            msg_type = msg["type"]
+            data = msg["data"]
+            try:
+                if msg_type == "snapshot":
+                    self._process_snapshot(orderbook, data)
+                elif msg_type == "delta":
+                    self._process_delta(orderbook, data)
+                elif msg_type == "bbo":
+                    self._process_bbo(orderbook, data)
+                else:
+                    continue
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Failed to process warmup message {idx} (type: {msg_type}): {exc}"
+                ) from exc
+            warmup_count += 1
+            start_idx = idx + 1
 
         benchmark_start = time.perf_counter_ns()
-        total_to_process = len(messages) - start_idx
+        max_measured_messages = self.config.num_operations
+        available_messages = len(messages) - start_idx
+        total_to_process = (
+            min(available_messages, max_measured_messages)
+            if max_measured_messages > 0
+            else available_messages
+        )
         processed_count = 0
         last_progress_time = time.perf_counter_ns()
-
-        max_measured_messages = self.config.num_operations
 
         for msg_idx, msg in enumerate(messages[start_idx:], start=start_idx):
             if max_measured_messages > 0 and processed_count >= max_measured_messages:
@@ -535,14 +548,14 @@ class AdvancedOrderbookBenchmark(BenchmarkRunner[AdvancedOrderbookBenchmarkConfi
                 ) from exc
 
         benchmark_end = time.perf_counter_ns()
-        self.stats.total_time_ns = benchmark_end - benchmark_start
+        stats.total_time_ns = benchmark_end - benchmark_start
 
         print(
             "\nStats collected: "
-            f"snapshot={len(_operation_latencies(self.stats, 'snapshot'))}, "
-            f"bbo={len(_operation_latencies(self.stats, 'bbo'))}, "
-            f"delta={len(_operation_latencies(self.stats, 'delta'))}, "
-            f"total={self.stats.total_operations}",
+            f"snapshot={len(_operation_latencies(stats, 'snapshot'))}, "
+            f"bbo={len(_operation_latencies(stats, 'bbo'))}, "
+            f"delta={len(_operation_latencies(stats, 'delta'))}, "
+            f"total={stats.total_operations}",
             flush=True,
         )
 
@@ -565,12 +578,10 @@ def _stats_copy(stats: BenchmarkStatistics) -> BenchmarkStatistics:
 
 def _build_config_from_args(args) -> AdvancedOrderbookBenchmarkConfig:
     """Build config from CLI args."""
-    max_messages = 0 if args.operations == 100_000 else args.operations
-
     return AdvancedOrderbookBenchmarkConfig(
         input_path=args.input,
         warmup_operations=args.warmup,
-        num_operations=max_messages,
+        num_operations=args.operations,
         num_levels=args.levels,
         use_sortedness_hint=args.use_sortedness_hint,
     )
@@ -706,9 +717,10 @@ def main() -> None:
             "(default: False, uses UNKNOWN)."
         ),
     )
-    cli.parser.description += (
-        ". For --multi-size, tested levels are 2^3..2^12 (8..4096)."
-    )
+    cli.parser.set_defaults(operations=0)
+    cli.parser.description = (
+        cli.parser.description or ""
+    ) + ". For --multi-size, tested levels are 2^3..2^12 (8..4096)."
 
     args = cli.parse()
     config = _build_config_from_args(args)

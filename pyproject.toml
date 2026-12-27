@@ -53,11 +53,10 @@ requires = [
 ]
 build-backend = "setuptools.build_meta"
 
-[tool.setuptools]
-zip-safe = false
-
 [tool.setuptools.packages.find]
 where = ["src"]
+include = ["mm_toolbox*"]
+exclude = ["*.c"]
 
 [tool.cibuildwheel]
 build = "cp312-* cp313-* cp314-* cp315-*"

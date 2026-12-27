@@ -28,6 +28,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+from pathlib import Path
 from typing import Any
 
 import msgspec
@@ -49,20 +50,21 @@ from mm_toolbox.rate_limiter import RateLimiter
 from mm_toolbox.ringbuffer.shm import ShmMpscConsumer, ShmMpscProducer
 from mm_toolbox.websocket import WsConnectionConfig, WsSingle
 
-if __package__:
-    from ._stream_guard import (
-        FeedSubscription,
+try:
+    from examples._stream_guard import (
         FeedIntegrityError,
+        FeedSubscription,
         assert_no_receive_loss,
         assert_no_transport_loss,
         consume_batch,
         forward_message,
         run_feeds,
     )
-else:
-    from _stream_guard import (
-        FeedSubscription,
+except ModuleNotFoundError:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from examples._stream_guard import (
         FeedIntegrityError,
+        FeedSubscription,
         assert_no_receive_loss,
         assert_no_transport_loss,
         consume_batch,
@@ -567,6 +569,11 @@ class MasterProcess:
 # ---------------------------------------------------------------------------
 
 
+def _raise_keyboard_interrupt(signum: int, frame: Any) -> None:
+    """Convert SIGTERM/SIGINT into KeyboardInterrupt for safe unwinding."""
+    raise KeyboardInterrupt
+
+
 def worker_entry(
     symbol: str,
     logger_path: str,
@@ -588,14 +595,13 @@ def worker_entry(
 
     worker = WorkerProcess(symbol, logger_path, data_path)
 
-    def _signal_handler(signum: int, frame: Any) -> None:
+    signal.signal(signal.SIGTERM, _raise_keyboard_interrupt)
+    signal.signal(signal.SIGINT, _raise_keyboard_interrupt)
+
+    try:
+        worker.run()
+    finally:
         worker.shutdown()
-        sys.exit(0)
-
-    signal.signal(signal.SIGTERM, _signal_handler)
-    signal.signal(signal.SIGINT, _signal_handler)
-
-    worker.run()
 
 
 def master_entry(
@@ -616,12 +622,8 @@ def master_entry(
     """
     master = MasterProcess(symbols, symbol_info, logger_path, data_path)
 
-    def _signal_handler(signum: int, frame: Any) -> None:
-        master.shutdown()
-        sys.exit(0)
-
-    signal.signal(signal.SIGTERM, _signal_handler)
-    signal.signal(signal.SIGINT, _signal_handler)
+    signal.signal(signal.SIGTERM, _raise_keyboard_interrupt)
+    signal.signal(signal.SIGINT, _raise_keyboard_interrupt)
 
     try:
         # Publish readiness only after every requested snapshot succeeds.
@@ -629,6 +631,8 @@ def master_entry(
         startup = StartupEvent(startup_event_path)
         startup.set()
         master.run()
+    except KeyboardInterrupt:
+        pass
     finally:
         master.shutdown()
 

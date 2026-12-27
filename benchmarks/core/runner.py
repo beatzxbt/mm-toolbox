@@ -71,10 +71,16 @@ class BenchmarkRunner(ABC, Generic[TConfig]):
             subject: Object returned by _create_subject().
         """
 
+    def _require_stats(self) -> BenchmarkStatistics:
+        """Return initialized statistics or raise if run() has not started."""
+        if self.stats is None:
+            raise RuntimeError("Statistics not initialized")
+        return self.stats
+
     def measure_operation(
         self,
         operation_name: str,
-        operation_callable: Callable[[], None],
+        operation_callable: Callable[[], object],
         warmup_count: int | None = None,
         measure_count: int | None = None,
         **metadata,
@@ -91,8 +97,7 @@ class BenchmarkRunner(ABC, Generic[TConfig]):
             measure_count: Number of measurement iterations (defaults to config).
             **metadata: Optional metadata to track with each measurement.
         """
-        if self.stats is None:
-            raise RuntimeError("Statistics not initialized")
+        stats = self._require_stats()
 
         warmup = self.config.warmup_operations if warmup_count is None else warmup_count
         measure = self.config.num_operations if measure_count is None else measure_count
@@ -102,7 +107,7 @@ class BenchmarkRunner(ABC, Generic[TConfig]):
             operation_callable()
 
         # Measurement phase
-        metrics = self.stats.add_operation(operation_name)
+        metrics = stats.add_operation(operation_name)
         for _ in range(measure):
             start = time.perf_counter_ns()
             operation_callable()

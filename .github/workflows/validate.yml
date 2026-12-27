@@ -37,10 +37,6 @@ jobs:
       run: |
         uv sync --locked --all-groups --no-install-project --python ${{ matrix.python-version }}
 
-    - name: Build Cython extensions
-      run: |
-        make build
-
     - name: Run tests
       run: |
         make test-all
@@ -95,3 +91,15 @@ jobs:
       run: |
         PYTHONPATH=src uv run pytest --require-native --orderbook-extended \
           --timeout=600 -q tests/orderbook/test_scenarios.py::test_extended_orderbook_replay
+
+  test-c-macos:
+    name: C unit tests on macOS arm64
+    runs-on: macos-latest
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        ref: ${{ github.sha }}
+
+    - name: Run C unit tests
+      run: make test-c

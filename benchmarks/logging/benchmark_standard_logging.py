@@ -138,8 +138,9 @@ class StandardLoggingBenchmark(BenchmarkRunner[StandardLoggingBenchmarkConfig]):
         if logger.is_running():
             logger.shutdown()
 
-    def _run_benchmark_suite(self, _subject: None) -> None:
+    def _run_benchmark_suite(self, subject: None) -> None:
         """Run all benchmark operations."""
+        _ = subject
         self._benchmark_emit_info_ns_per_msg()
         self._benchmark_shutdown_empty()
         self._benchmark_shutdown_flush()

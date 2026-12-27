@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import atexit
 import multiprocessing
+import multiprocessing.synchronize
 import os
 import queue
 import time
@@ -76,6 +77,16 @@ class SHMBenchmarkConfig(BaseBenchmarkConfig):
     run_throughput: bool = True
 
 
+def _required_spsc_capacity(
+    capacity_bytes: int,
+    payload_size: int,
+    num_messages: int,
+) -> int:
+    """Compute required ring capacity accounting for SHM format-2 8-byte alignment."""
+    record_size = 8 + ((payload_size + 7) & ~7)
+    return max(capacity_bytes, num_messages * record_size)
+
+
 def latency_benchmark_insert(
     capacity_bytes: int,
     payload_size: int,
@@ -83,7 +94,9 @@ def latency_benchmark_insert(
     path: str,
 ) -> np.ndarray:
     """Benchmark insert latency (producer only, no consumer pressure)."""
-    required_capacity = max(capacity_bytes, num_iterations * (8 + payload_size))
+    required_capacity = _required_spsc_capacity(
+        capacity_bytes, payload_size, num_iterations
+    )
     payload = b"x" * payload_size
     latencies = np.zeros(num_iterations, dtype=np.int64)
 
@@ -108,7 +121,9 @@ def latency_benchmark_consume(
     path: str,
 ) -> np.ndarray:
     """Benchmark consume latency (pre-filled buffer)."""
-    required_capacity = max(capacity_bytes, num_iterations * (8 + payload_size))
+    required_capacity = _required_spsc_capacity(
+        capacity_bytes, payload_size, num_iterations
+    )
     payload = b"x" * payload_size
 
     with ShmSpscProducer(
@@ -133,7 +148,7 @@ def _producer_process(
     payload_size: int,
     num_messages: int,
     result_queue: Queue,
-    barrier: multiprocessing.Barrier,
+    barrier: multiprocessing.synchronize.Barrier,
 ) -> None:
     """Producer process for throughput benchmark."""
     payload = b"x" * payload_size
@@ -158,7 +173,7 @@ def _consumer_process(
     payload_size: int,
     num_messages: int,
     result_queue: Queue,
-    barrier: multiprocessing.Barrier,
+    barrier: multiprocessing.synchronize.Barrier,
 ) -> None:
     """Consumer process for throughput benchmark."""
     barrier.wait()
@@ -186,7 +201,9 @@ def throughput_benchmark(
 ) -> tuple[int, int, int, int]:
     """Benchmark producer-consumer throughput across processes."""
     # Ensure buffer is large enough to hold all messages without drops
-    required_capacity = max(capacity_bytes, num_messages * (8 + payload_size))
+    required_capacity = _required_spsc_capacity(
+        capacity_bytes, payload_size, num_messages
+    )
     result_queue: Queue = Queue()
     barrier = multiprocessing.Barrier(2)
 
@@ -285,7 +302,7 @@ class ShmSpscRingBufferBenchmark(BenchmarkRunner[SHMBenchmarkConfig]):
         latencies: np.ndarray,
     ) -> None:
         """Record all latency samples into shared benchmark stats."""
-        metrics = self.stats.add_operation(operation_name)
+        metrics = self._require_stats().add_operation(operation_name)
         for latency in latencies:
             metrics.add_latency(int(latency), payload_size=payload_size)
 
@@ -297,7 +314,7 @@ class ShmSpscRingBufferBenchmark(BenchmarkRunner[SHMBenchmarkConfig]):
         count: int,
     ) -> None:
         """Record ns-per-message latency sample derived from throughput run."""
-        metrics = self.stats.add_operation(operation_name)
+        metrics = self._require_stats().add_operation(operation_name)
         ns_per_message = int(duration_ns / count) if count > 0 else int(duration_ns)
         metrics.add_latency(
             ns_per_message,
@@ -312,7 +329,7 @@ class ShmSpscRingBufferBenchmark(BenchmarkRunner[SHMBenchmarkConfig]):
         if p.exists():
             p.unlink()
 
-    def _run_benchmark_suite(self, _subject: None) -> None:
+    def _run_benchmark_suite(self, subject: None) -> None:
         """Run configured SHM benchmark suite."""
         base_path = f"/tmp/shm_bench_{os.getpid()}"
 

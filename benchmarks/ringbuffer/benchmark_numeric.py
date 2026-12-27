@@ -50,7 +50,7 @@ class NumericBenchmarkConfig(BaseBenchmarkConfig):
     buffer_size: int = 1024
     batch_sizes: list[int] = field(default_factory=lambda: [1, 10, 100, 1000])
     disable_async: bool = True
-    dtype: type = np.float32
+    dtype: type[np.floating] = np.float32
 
 
 class NumericRingBufferBenchmark(BenchmarkRunner[NumericBenchmarkConfig]):
@@ -94,12 +94,13 @@ class NumericRingBufferBenchmark(BenchmarkRunner[NumericBenchmarkConfig]):
         """Convert numpy scalar to Python float for Cython fused dispatch."""
         return float(self.data[idx % len(self.data)])
 
-    def _run_benchmark_suite(self, _subject: NumericRingBuffer) -> None:
+    def _run_benchmark_suite(self, subject: NumericRingBuffer) -> None:
         """Run full benchmark suite.
 
         Args:
-            _subject: Unused base subject required by BenchmarkRunner interface.
+            subject: Unused base subject required by BenchmarkRunner interface.
         """
+        _ = subject
         print("Running synchronous benchmarks...")
         self._run_sync_suite()
 
@@ -224,7 +225,7 @@ class NumericRingBufferBenchmark(BenchmarkRunner[NumericBenchmarkConfig]):
         for i in range(self.config.warmup_operations + self.config.num_operations):
             rb.insert(self._to_py_float(i))
 
-        metrics = self.stats.add_operation("aconsume")
+        metrics = self._require_stats().add_operation("aconsume")
 
         for _ in range(self.config.warmup_operations):
             if not rb.is_empty():
@@ -243,7 +244,7 @@ class NumericRingBufferBenchmark(BenchmarkRunner[NumericBenchmarkConfig]):
         """Benchmark async consume iterable."""
         fill_size = min(self.config.buffer_size, 1000)
         num_iterations = max(1, self.config.num_operations // fill_size)
-        metrics = self.stats.add_operation("aconsume_iterable")
+        metrics = self._require_stats().add_operation("aconsume_iterable")
 
         for _ in range(num_iterations):
             rb.insert_batch(self.data[:fill_size])

@@ -6,6 +6,7 @@ Replaces duplicated report generation methods.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -137,7 +138,7 @@ class ComparativeReporter:
 
     def print_comparative_table(
         self,
-        results: list[tuple[int, BenchmarkStatistics]],
+        results: Sequence[tuple[int | float | str, BenchmarkStatistics]],
         key_operations: list[str],
     ) -> None:
         """Print comparative table across sizes.

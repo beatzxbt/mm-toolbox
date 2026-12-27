@@ -5,6 +5,7 @@ import json
 from io import StringIO
 import sys
 from types import SimpleNamespace
+from typing import Any
 
 import aiohttp
 import pytest
@@ -547,21 +548,28 @@ async def test_cancellation_after_bridge_preserves_previous_capture(
     assert all(socket.closed for socket in session.sockets.values())
 
 
-async def publish_events(events, *, max_messages, snapshot=None):
+async def publish_events(
+    events, *, max_messages: int, snapshot: dict[str, Any] | None = None
+):
     """Exercise the real publication owner with deterministic receive order."""
-    snapshot = snapshot or {"lastUpdateId": 100, "bids": [], "asks": []}
+    snapshot_data: dict[str, Any] = snapshot or {
+        "lastUpdateId": 100,
+        "bids": [],
+        "asks": [],
+    }
     collector = collect_data.BinanceDataCollector(
         collect_data.CollectorConfig("unused.jsonl", max_messages, "BTCUSDT", 5)
     )
-    collector.output_file = StringIO()
-    collector._write_message("snapshot", snapshot, 999)
+    output = StringIO()
+    collector.output_file = output
+    collector._write_message("snapshot", snapshot_data, 999)
     queue = collect_data._BufferedEvents()
     for timestamp, (kind, data) in enumerate(events, 1):
         await queue.put(kind, json.dumps(data), timestamp)
     await asyncio.wait_for(
-        collector._process_events(queue, snapshot["lastUpdateId"]), 2
+        collector._process_events(queue, int(snapshot_data["lastUpdateId"])), 2
     )
-    return [json.loads(line) for line in collector.output_file.getvalue().splitlines()]
+    return [json.loads(line) for line in output.getvalue().splitlines()]
 
 
 @pytest.mark.asyncio
@@ -662,7 +670,8 @@ async def test_gap_is_validated_before_releasing_pending_bbo(tmp_path):
     collector = collect_data.BinanceDataCollector(
         collect_data.CollectorConfig(str(tmp_path / "unused"), 5, "BTCUSDT", 5)
     )
-    collector.output_file = StringIO()
+    output = StringIO()
+    collector.output_file = output
     collector._write_message("snapshot", {"lastUpdateId": 100}, 0)
     events = collect_data._BufferedEvents()
     for kind, data in [
@@ -673,9 +682,7 @@ async def test_gap_is_validated_before_releasing_pending_bbo(tmp_path):
         await events.put(kind, json.dumps(data), 1)
     with pytest.raises(RuntimeError, match="expected pu=110, got 115"):
         await collector._process_events(events, 100)
-    records = [
-        json.loads(line) for line in collector.output_file.getvalue().splitlines()
-    ]
+    records = [json.loads(line) for line in output.getvalue().splitlines()]
     assert [record["type"] for record in records] == ["snapshot", "delta"]
 
 
@@ -799,12 +806,12 @@ async def test_offline_publication_replays_full_depth_against_independent_refere
     from tests.orderbook.adapters import make_target
     from tests.orderbook.reference import ReferenceBook
 
-    snapshot = {
+    snapshot: dict[str, Any] = {
         "lastUpdateId": 100,
         "bids": [["99", "3"], ["98", "4"]],
         "asks": [["101", "3"], ["102", "4"]],
     }
-    source = [
+    source: list[tuple[str, dict[str, Any]]] = [
         (
             "delta",
             {"U": 99, "u": 110, "pu": 98, "b": [["99", "2"]], "a": [["101", "2"]]},
@@ -955,7 +962,8 @@ async def test_recorded_binance_prefix_publication_matches_raw_depth_oracle(targ
     collector = collect_data.BinanceDataCollector(
         collect_data.CollectorConfig("unused.jsonl", 744, "BTCUSDT", 5)
     )
-    collector.output_file = StringIO()
+    output = StringIO()
+    collector.output_file = output
     collector._write_message("snapshot", snapshot, source[0]["recv_ts_ns"])
     events = collect_data._BufferedEvents()
     for record in source[1:]:
@@ -965,9 +973,7 @@ async def test_recorded_binance_prefix_publication_matches_raw_depth_oracle(targ
     await asyncio.wait_for(
         collector._process_events(events, snapshot["lastUpdateId"]), 2
     )
-    published = [
-        json.loads(line) for line in collector.output_file.getvalue().splitlines()
-    ]
+    published = [json.loads(line) for line in output.getvalue().splitlines()]
     assert Counter(record["type"] for record in published) == {
         "snapshot": 1,
         "delta": 33,
