@@ -14,12 +14,12 @@ cdef class Rounder:
         double          _inverse_lot_size
         double          _tick_rounding_factor
         double          _lot_rounding_factor
-    
-    # def               __cinit__(self, double tick_size, double lot_size)
+        int             _tick_exp
+        int             _lot_exp
 
-    cdef inline double _grid_value(self, double ticks, double step, double factor) noexcept nogil
-    cdef inline double _quantize(self, double value, double step, double inverse, double factor, bint up)
-    
+    cdef inline double _grid_value(self, double ticks, double step, double factor, int exp) noexcept nogil
+    cdef inline double _quantize(self, double value, double step, double inverse, double factor, int exp, bint up)
+
     cpdef double        bid(self, double price)
     cpdef double        ask(self, double price)
     cpdef double        size(self, double size)

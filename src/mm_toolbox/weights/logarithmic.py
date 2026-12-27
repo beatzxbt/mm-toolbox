@@ -21,8 +21,10 @@ def logarithmic_weights(num: int, normalized: bool = True) -> NDArray[np.float64
     Raises:
         ValueError: If ``num`` is <= 1.
     """
-    if num <= 1:
-        raise ValueError(f"Invalid number of weights; expected > 1 but got {num}.")
+    if isinstance(num, bool) or not isinstance(num, int) or num <= 1:
+        raise ValueError(
+            f"Invalid number of weights; expected integer > 1 but got {num!r}."
+        )
 
     # Start from 1 to avoid log(0)
     weights = np.log(np.arange(1, num + 1, dtype=np.float64))

@@ -422,6 +422,51 @@ def test_factory_duration_and_per_second_policy(factory: str) -> None:
     assert limiter.try_consume().allowed
 
 
+@pytest.mark.parametrize("capacity", [1 << 40, I64_MAX])
+def test_factories_support_64bit_capacity(capacity: int) -> None:
+    """Factory helpers accept full 64-bit capacities without 32-bit C int truncation."""
+    per_sec = ClockedRateLimiter.per_second(capacity)
+    per_min = ClockedRateLimiter.per_minute(capacity)
+    per_win = ClockedRateLimiter.per_window(capacity, 4)
+
+    assert per_sec.tokens_remaining() == capacity
+    assert per_min.tokens_remaining() == capacity
+    assert per_win.tokens_remaining() == capacity
+    assert per_sec.try_consume_multiple(1 << 32).allowed
+    assert per_sec.tokens_remaining() == capacity - (1 << 32)
+
+
+@pytest.mark.parametrize("strategy", STRATEGIES)
+def test_clock_rollback_does_not_refill_or_crash(strategy: SubBucketStrategy) -> None:
+    """Clock rollback (now_ms < window_start_ms) clamps safely to bucket 0 without refilling."""
+    limiter = make_limiter(capacity=4, window_s=2, strategy=strategy)
+    limiter.now_ms = 5000
+    limiter.refill()
+
+    assert limiter.try_consume().allowed
+    assert limiter.tokens_remaining() == 3
+
+    # Roll the clock backward before window_start_ms (including negative time).
+    for rolled_back in (4999, 3000, 0, -5000):
+        limiter.now_ms = rolled_back
+        assert limiter.tokens_remaining() == 3
+        assert limiter.usage() == 0.25
+
+    # Bucket 0 already spent 1 token; consuming 1 more succeeds and stays in bucket 0.
+    limiter.now_ms = 4000
+    second = limiter.try_consume()
+    assert second.allowed
+    assert second.remaining == 2
+    if strategy is SubBucketStrategy.PER_SECOND:
+        # Bucket 0 allocation is 2, so a third token is denied while rolled back.
+        assert not limiter.try_consume().allowed
+
+    # Advancing to window_start_ms + window_ms refills cleanly.
+    limiter.now_ms = 7000
+    assert limiter.tokens_remaining() == 4
+    assert limiter.usage() == 0.0
+
+
 def test_production_monotonic_clock_refills() -> None:
     """One integration smoke test keeps the real native clock connected."""
     config = RateLimiterConfig(

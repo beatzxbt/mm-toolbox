@@ -10,6 +10,7 @@ Price and size rounding utilities.
 ## Basic usage
 
 ```python
+import numpy as np
 from mm_toolbox.rounding import Rounder, RounderConfig
 
 config = RounderConfig.default(tick_size=0.01, lot_size=0.001)

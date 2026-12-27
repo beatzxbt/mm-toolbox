@@ -5,6 +5,8 @@ calculation, normalization, length, ordering, custom parameters, edge cases,
 and numerical properties.
 """
 
+from typing import Any, cast
+
 import numpy as np
 import pytest
 
@@ -21,11 +23,15 @@ class TestEmaWeightsBasic:
         assert result.dtype == np.float64
 
     def test_default_alpha_calculation(self):
-        """Given window size, When ema_weights called with default alpha, Then uses 2/(window+1)."""
+        """Given window size, When ema_weights called with default alpha, Then matches closed-form 2/(window+1)."""
         window = 5
         result = ema_weights(window)
-        expected = ema_weights(window, alpha=2.0 / float(window + 1))
-        np.testing.assert_allclose(result, expected, rtol=1e-12)
+        alpha = 2.0 / (window + 1)
+        raw = alpha * np.power(
+            1.0 - alpha, np.arange(window - 1, -1, -1, dtype=np.float64)
+        )
+        expected = raw / raw.sum()
+        np.testing.assert_allclose(result, expected, rtol=1e-12, atol=0.0)
 
     def test_weights_normalization(self):
         """Given window size, When ema_weights called, Then sums to 1.0."""
@@ -42,11 +48,11 @@ class TestEmaWeightsBasic:
             assert len(result) == window
 
     def test_weights_ordering(self):
-        """Given window size, When ema_weights called, Then descending order (most recent first)."""
+        """Given window size, When ema_weights called, Then strictly ascending chronological order (most recent last)."""
         result = ema_weights(5)
-        # EMA weights should be in descending order (most recent = highest weight)
+        # EMA weights are in chronological order: oldest first, most recent last
         for i in range(len(result) - 1):
-            assert result[i] <= result[i + 1]
+            assert result[i] < result[i + 1]
 
 
 class TestEmaWeightsCustomParameters:
@@ -111,17 +117,14 @@ class TestEmaWeightsCustomParameters:
 class TestEmaWeightsEdgeCases:
     """Layer 1: Test edge cases and error handling."""
 
-    def test_invalid_window_sizes(self):
-        """Given invalid window sizes, When ema_weights called, Then raises ValueError."""
-        # Window size <= 1 should raise ValueError
+    @pytest.mark.parametrize(
+        "bad_window",
+        [1, 0, -1, True, False, 2.0, 2.5, float("nan"), float("inf"), "5"],
+    )
+    def test_invalid_window_sizes(self, bad_window: object):
+        """Given non-integer, bool, NaN, or <= 1 window sizes, Raises ValueError."""
         with pytest.raises(ValueError, match="Invalid window size"):
-            ema_weights(1)
-
-        with pytest.raises(ValueError, match="Invalid window size"):
-            ema_weights(0)
-
-        with pytest.raises(ValueError, match="Invalid window size"):
-            ema_weights(-1)
+            ema_weights(cast(Any, bad_window))
 
     def test_minimum_valid_window(self):
         """Given minimum valid window size, When ema_weights called, Then returns 2-element array."""
@@ -207,9 +210,10 @@ class TestEmaWeightsNumerical:
         assert np.all(np.isfinite(result))
 
     @pytest.mark.parametrize(
-        "alpha", [float("nan"), float("inf"), -float("inf"), -0.1, 1.1]
+        "alpha",
+        [float("nan"), float("inf"), -float("inf"), -0.1, 1.1, True, False],
     )
-    def test_alpha_must_be_finite_and_in_unit_interval(self, alpha: float) -> None:
-        """Non-finite and out-of-range smoothing factors are rejected."""
+    def test_alpha_must_be_finite_and_in_unit_interval(self, alpha: object) -> None:
+        """Non-finite, bool, and out-of-range smoothing factors are rejected."""
         with pytest.raises(ValueError, match="alpha must be finite"):
-            ema_weights(4, alpha=alpha)
+            ema_weights(4, alpha=cast(Any, alpha))

@@ -12,5 +12,5 @@ cdef class ClockedRateLimiter(RateLimiter):
         # The base C constructor runs before this subclass's virtual clock is active.
         self.refill()
 
-    cdef i64 _now_ms(self) noexcept:
+    cdef i64 _now_ms(self) except? -1:
         return self.now_ms
