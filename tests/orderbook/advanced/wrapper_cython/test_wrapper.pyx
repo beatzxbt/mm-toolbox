@@ -26,6 +26,14 @@ DEF TICK_SIZE = 0.01
 DEF LOT_SIZE = 0.001
 
 
+cdef OrderbookLevels _empty_levels():
+    """Return a zeroed OrderbookLevels struct without heap allocation."""
+    cdef OrderbookLevels levels
+    levels.num_levels = 0
+    levels.levels = NULL
+    return levels
+
+
 cdef OrderbookLevels _alloc_levels(u64 count):
     """Allocate an OrderbookLevels struct with given capacity.
 
@@ -35,6 +43,8 @@ cdef OrderbookLevels _alloc_levels(u64 count):
     Returns:
         OrderbookLevels with allocated array and num_levels set.
     """
+    if count == 0:
+        return _empty_levels()
     cdef OrderbookLevel* arr = <OrderbookLevel*>malloc(count * sizeof(OrderbookLevel))
     cdef OrderbookLevels levels
     levels.num_levels = count
@@ -162,39 +172,52 @@ def test_wrapper_consume_deltas_delegation():
     """Test consume_deltas delegates correctly and updates BBO size."""
     cdef CyAdvancedOrderbook book = _create_book()
     _populate_book(book)
-    
+
     cdef double ask_prices[1]
     cdef double ask_sizes[1]
     ask_prices[0] = 100.01
     ask_sizes[0] = 5.0
-    
+
     cdef OrderbookLevels delta_asks = _make_levels(ask_prices, ask_sizes, 1, TICK_SIZE, LOT_SIZE)
-    cdef OrderbookLevels delta_bids = _alloc_levels(0)
-    delta_bids.num_levels = 0
-    
+    cdef OrderbookLevels delta_bids = _empty_levels()
+
     book.consume_deltas(delta_asks, delta_bids)
-    
-    cdef double mid = book.get_mid_price()
-    assert _approx_eq(mid, 100.00)
+
+    cdef OrderbookLevel best_ask = book.get_ask(0)
+    cdef OrderbookLevel best_bid = book.get_bid(0)
+    assert book.get_num_asks() == 2
+    assert book.get_num_bids() == 2
+    assert _approx_eq(best_ask.price, 100.01)
+    assert _approx_eq(best_ask.size, 5.0)
+    assert _approx_eq(best_bid.price, 100.00)
+    assert _approx_eq(best_bid.size, 1.0)
+    assert _approx_eq(book.get_mid_price(), 100.00)
     _free_levels(&delta_asks)
 
 
 def test_wrapper_consume_bbo_delegation():
-    """Test consume_bbo delegates correctly and updates BBO size."""
+    """Test consume_bbo delegates correctly and updates BBO size and metadata."""
     cdef CyAdvancedOrderbook book = _create_book()
     _populate_book(book)
-    
+
     cdef OrderbookLevel new_ask = _make_level(
-        100.01, 5.0, TICK_SIZE, LOT_SIZE, 1
+        100.01, 5.0, TICK_SIZE, LOT_SIZE, 7
     )
     cdef OrderbookLevel new_bid = _make_level(
-        100.00, 5.0, TICK_SIZE, LOT_SIZE, 1
+        100.00, 6.0, TICK_SIZE, LOT_SIZE, 9
     )
-    
+
     book.consume_bbo(new_ask, new_bid)
-    
-    cdef double mid = book.get_mid_price()
-    assert _approx_eq(mid, 100.00)
+
+    cdef OrderbookLevel best_bid = book.get_bid(0)
+    cdef OrderbookLevel best_ask = book.get_ask(0)
+    assert _approx_eq(best_bid.price, 100.00)
+    assert _approx_eq(best_bid.size, 6.0)
+    assert best_bid.norders == 9
+    assert _approx_eq(best_ask.price, 100.01)
+    assert _approx_eq(best_ask.size, 5.0)
+    assert best_ask.norders == 7
+    assert _approx_eq(book.get_mid_price(), 100.00)
 
 
 def test_wrapper_consume_bbo_rejects_crossed_input():
@@ -221,11 +244,19 @@ def test_wrapper_calculation_delegation():
     """Test all price/spread/impact calculations delegate correctly."""
     cdef CyAdvancedOrderbook book = _create_book()
     _populate_book(book)
-    
+
     assert _approx_eq(book.get_mid_price(), 100.00)
     assert _approx_eq(book.get_bbo_spread(), 0.01)
-    assert book.get_wmid_price() > 0
+    # (10000 * 1000 + 10001 * 1500) // 2500 = 10000 -> 100.00
+    assert _approx_eq(book.get_wmid_price(), 100.00)
+    assert _approx_eq(book.get_volume_weighted_mid_price(0.5, True), 100.005)
     assert _approx_eq(book.get_price_impact(0.5, True, True), 0.0)
+    assert _approx_eq(book.get_price_impact(2.0, True, True), 0.01)
+    assert _approx_eq(book.get_size_for_price_impact_bps(10.0, True, True), 4.0)
+    assert not book.is_bbo_crossed(100.00, 100.01)
+    assert book.is_bbo_crossed(100.02, 100.05)
+    assert not book.does_bbo_price_change(100.00, 100.01)
+    assert book.does_bbo_price_change(99.99, 100.01)
 
 
 def test_wrapper_clear_delegation():
@@ -233,13 +264,71 @@ def test_wrapper_clear_delegation():
     cdef CyAdvancedOrderbook book = _create_book()
     _populate_book(book)
     book.clear()
-    
+
     cdef bint raised = False
     try:
         book.get_mid_price()
     except RuntimeError:
         raised = True
     assert raised
+
+
+def test_wrapper_get_bid_ask_out_of_bounds_raises():
+    """Test get_bid and get_ask raise IndexError on empty book and OOB indices."""
+    cdef CyAdvancedOrderbook book = _create_book()
+    cdef bint raised
+
+    # Empty book: index 0 must raise IndexError on both sides
+    raised = False
+    try:
+        book.get_bid(0)
+    except IndexError:
+        raised = True
+    assert raised, "Expected IndexError for get_bid(0) on empty book"
+
+    raised = False
+    try:
+        book.get_ask(0)
+    except IndexError:
+        raised = True
+    assert raised, "Expected IndexError for get_ask(0) on empty book"
+
+    _populate_book(book)
+    # 2 levels on each side: index 0, 1 valid; index 2 and large index must raise IndexError
+    assert _approx_eq(book.get_bid(1).price, 99.99)
+    assert _approx_eq(book.get_ask(1).price, 100.02)
+
+    for bad_idx in (2, 3, 63, 1000):
+        raised = False
+        try:
+            book.get_bid(bad_idx)
+        except IndexError:
+            raised = True
+        assert raised, f"Expected IndexError for get_bid({bad_idx})"
+
+        raised = False
+        try:
+            book.get_ask(bad_idx)
+        except IndexError:
+            raised = True
+        assert raised, f"Expected IndexError for get_ask({bad_idx})"
+
+
+def test_wrapper_init_rejects_tiny_tick_lot():
+    """Test CyAdvancedOrderbook rejects tiny tick_size/lot_size whose reciprocal overflows."""
+    cdef bint raised = False
+    try:
+        _book = CyAdvancedOrderbook(1e-309, 0.001, 16)
+    except ValueError:
+        raised = True
+    assert raised, "Expected ValueError for tick_size=1e-309"
+
+    raised = False
+    try:
+        _book = CyAdvancedOrderbook(0.01, 1e-309, 16)
+    except ValueError:
+        raised = True
+    assert raised, "Expected ValueError for lot_size=1e-309"
 
 
 cdef class NativeBookAdapter:

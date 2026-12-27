@@ -124,18 +124,24 @@ cdef class PyOrderbookLevels:
             raise ValueError("Invalid levels_ptr; expected non-null")
         if num_levels == 0:
             raise ValueError("Invalid num_levels; expected >0")
+        if num_levels > (<size_t>-1) // sizeof(OrderbookLevel):
+            raise MemoryError("Requested levels count exceeds addressable memory")
 
-        cdef u64 size = sizeof(OrderbookLevel) * num_levels
+        cdef size_t size = <size_t>num_levels * sizeof(OrderbookLevel)
         cdef OrderbookLevel* new_levels = <OrderbookLevel*>malloc(size)
         if new_levels == NULL:
             raise MemoryError("Failed to allocate memory for new levels")
         memcpy(new_levels, levels_ptr, size)
-        return PyOrderbookLevels._create(num_levels, new_levels)
+        try:
+            return PyOrderbookLevels._create(num_levels, new_levels)
+        except:
+            free(new_levels)
+            raise
 
     @staticmethod
     def from_list(
-        list[double] prices,
-        list[double] sizes,
+        list[double] prices not None,
+        list[double] sizes not None,
         list[u64] norders=None,
         bint verify_values=True,
     ) -> Self:
@@ -156,10 +162,12 @@ cdef class PyOrderbookLevels:
                 "Mismatched lengths; expected same length for prices and norders "
                 f"but got {num} and {len_norders}"
             )
+        if <u64>num > (<size_t>-1) // sizeof(OrderbookLevel):
+            raise MemoryError("Requested levels count exceeds addressable memory")
 
         cdef:
             Py_ssize_t i
-            u64 size = sizeof(OrderbookLevel) * num
+            size_t size = <size_t>num * sizeof(OrderbookLevel)
             OrderbookLevel* new_levels = <OrderbookLevel*>malloc(size)
 
         if new_levels == NULL:
@@ -179,12 +187,16 @@ cdef class PyOrderbookLevels:
             free(new_levels)
             raise
 
-        return PyOrderbookLevels._create(<u64>num, new_levels)
+        try:
+            return PyOrderbookLevels._create(<u64>num, new_levels)
+        except:
+            free(new_levels)
+            raise
 
     @staticmethod
     def from_numpy(
-        double[:] prices,
-        double[:] sizes,
+        double[:] prices not None,
+        double[:] sizes not None,
         u64[:] norders=None,
         bint verify_values=True,
     ) -> Self:
@@ -203,10 +215,12 @@ cdef class PyOrderbookLevels:
                 "Mismatched lengths; expected same length for prices and norders "
                 f"but got {num} and {norders.shape[0]}"
             )
+        if <u64>num > (<size_t>-1) // sizeof(OrderbookLevel):
+            raise MemoryError("Requested levels count exceeds addressable memory")
 
         cdef:
             Py_ssize_t i
-            u64 size = sizeof(OrderbookLevel) * num
+            size_t size = <size_t>num * sizeof(OrderbookLevel)
             OrderbookLevel* new_levels = <OrderbookLevel*>malloc(size)
 
         if new_levels == NULL:
@@ -226,7 +240,11 @@ cdef class PyOrderbookLevels:
             free(new_levels)
             raise
 
-        return PyOrderbookLevels._create(<u64>num, new_levels)
+        try:
+            return PyOrderbookLevels._create(<u64>num, new_levels)
+        except:
+            free(new_levels)
+            raise
 
     cdef OrderbookLevels to_c_struct(self):
         return self._levels

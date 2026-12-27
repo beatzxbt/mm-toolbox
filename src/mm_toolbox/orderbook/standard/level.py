@@ -17,6 +17,10 @@ from .._precision import canonical_scale, reciprocal
 
 def _floor_scaled_units(raw: float, scale: float) -> int:
     """Floor against the represented grid, without a magnitude-based tolerance."""
+    if not isfinite(raw) or raw < 0.0:
+        raise ValueError(f"Invalid value; expected finite >=0 but got {raw}")
+    if not isfinite(scale) or scale <= 0.0:
+        raise ValueError(f"Invalid scale; expected finite >0 but got {scale}")
     scale = canonical_scale(scale)
     value = raw * scale
     if not isfinite(value) or value < 0.0 or value >= 18446744073709551616.0:
@@ -105,7 +109,11 @@ def price_from_ticks(ticks: int, tick_size: float) -> float:
         float: Reconstructed price.
 
     """
-    return ticks / reciprocal(tick_size) if tick_size < 1.0 else ticks * tick_size
+    if tick_size < 1.0:
+        scale = canonical_scale(reciprocal(tick_size))
+        if isfinite(scale) and scale < 4503599627370496.0 and scale == floor(scale):
+            return ticks / scale
+    return ticks * tick_size
 
 
 def size_from_lots(lots: int, lot_size: float) -> float:
@@ -119,7 +127,11 @@ def size_from_lots(lots: int, lot_size: float) -> float:
         float: Reconstructed size.
 
     """
-    return lots / reciprocal(lot_size) if lot_size < 1.0 else lots * lot_size
+    if lot_size < 1.0:
+        scale = canonical_scale(reciprocal(lot_size))
+        if isfinite(scale) and scale < 4503599627370496.0 and scale == floor(scale):
+            return lots / scale
+    return lots * lot_size
 
 
 class OrderbookLevel(Struct):
@@ -142,10 +154,10 @@ class OrderbookLevel(Struct):
 
     def __post_init__(self) -> None:
         """Validate orderbook level data after initialization."""
-        if self.price < 0.0:
-            raise ValueError(f"Invalid price; expected >=0 but got {self.price}")
-        if self.size < 0.0:
-            raise ValueError(f"Invalid size; expected >=0 but got {self.size}")
+        if self.price < 0.0 or not isfinite(self.price):
+            raise ValueError(f"Invalid price; expected finite >=0 but got {self.price}")
+        if self.size < 0.0 or not isfinite(self.size):
+            raise ValueError(f"Invalid size; expected finite >=0 but got {self.size}")
         if self.norders < 0:
             raise ValueError(f"Invalid norders; expected >=0 but got {self.norders}")
 
@@ -199,13 +211,13 @@ class OrderbookLevel(Struct):
             return
 
         if not unsafe:
-            if inv_tick_size <= 0.0:
+            if inv_tick_size <= 0.0 or not isfinite(inv_tick_size):
                 raise ValueError(
-                    f"Invalid inv_tick_size; expected >0 but got {inv_tick_size}"
+                    f"Invalid inv_tick_size; expected finite >0 but got {inv_tick_size}"
                 )
-            if inv_lot_size <= 0.0:
+            if inv_lot_size <= 0.0 or not isfinite(inv_lot_size):
                 raise ValueError(
-                    f"Invalid inv_lot_size; expected >0 but got {inv_lot_size}"
+                    f"Invalid inv_lot_size; expected finite >0 but got {inv_lot_size}"
                 )
 
         self.ticks = price_to_ticks_fast(self.price, inv_tick_size)

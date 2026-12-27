@@ -7,6 +7,7 @@ additional Python array/scalar boundaries and the lifetime of exported views.
 from __future__ import annotations
 
 import gc
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -196,3 +197,63 @@ def test_standard_book_owns_ingested_mutable_levels(operation):
     actual_bid, actual_ask = book.get_bbo()
     assert (actual_bid.price, actual_bid.size, actual_bid.norders) == (100.0, 7.0, 19)
     assert (actual_ask.price, actual_ask.size, actual_ask.norders) == (105.0, 8.0, 17)
+
+
+def test_get_bids_and_get_asks_do_not_clobber_active_numpy_views():
+    """M5: get_bids()/get_asks() must not overwrite reusable NumPy export buffers."""
+    book = make_book()
+    bid_view = book.get_bids_numpy()
+    ask_view = book.get_asks_numpy()
+    expected_bids = bid_view.copy()
+    expected_asks = ask_view.copy()
+
+    book.consume_deltas_numpy(**payload(changed=True))
+    bids_obj = book.get_bids()
+    asks_obj = book.get_asks()
+    assert isinstance(bids_obj, OrderbookLevels)
+    assert isinstance(asks_obj, OrderbookLevels)
+
+    # Prior NumPy views must remain completely untouched until get_*_numpy() is called.
+    np.testing.assert_array_equal(bid_view, expected_bids)
+    np.testing.assert_array_equal(ask_view, expected_asks)
+
+    # Returned PyOrderbookLevels hold the updated state (verify by re-ingesting).
+    copy_book = AdvancedOrderbook(tick_size=1.0, lot_size=1.0, num_levels=4)
+    copy_book.consume_snapshot(asks_obj, bids_obj)
+    assert copy_book.get_bids_numpy()["size"].tolist() == [70.0, 80.0]
+    assert copy_book.get_asks_numpy()["size"].tolist() == [75.0, 85.0]
+
+
+def test_none_arguments_to_python_wrapper_raise_type_error_without_mutation():
+    """C1: Passing None for required level/array arguments raises TypeError safely."""
+    book = make_book()
+    previous = state(book)
+    valid_levels = OrderbookLevels.from_list([105.0], [1.0], [1])
+    valid_level = OrderbookLevel(105.0, 1.0, 1)
+    none_val = cast(Any, None)
+
+    for method in ("consume_snapshot", "consume_deltas"):
+        fn = getattr(book, method)
+        with pytest.raises(TypeError):
+            fn(none_val, valid_levels)
+        with pytest.raises(TypeError):
+            fn(valid_levels, none_val)
+        with pytest.raises(TypeError):
+            fn(none_val, none_val)
+
+    with pytest.raises(TypeError):
+        book.consume_bbo(none_val, valid_level)
+    with pytest.raises(TypeError):
+        book.consume_bbo(valid_level, none_val)
+    with pytest.raises(TypeError):
+        book.consume_bbo(none_val, none_val)
+
+    for method in ("consume_snapshot_numpy", "consume_deltas_numpy"):
+        fn = getattr(book, method)
+        for key in ("ask_prices", "ask_sizes", "bid_prices", "bid_sizes"):
+            arrays: dict[str, Any] = payload(changed=True)
+            arrays[key] = None
+            with pytest.raises(TypeError):
+                fn(**arrays)
+
+    assert_state_equal(state(book), previous)

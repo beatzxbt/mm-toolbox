@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import numpy as np
 import pytest
 
 from mm_toolbox.orderbook.advanced import (
@@ -36,24 +35,6 @@ def _make_levels(
     return PyOrderbookLevels.from_list(prices, sizes, norders), False
 
 
-def _empty_levels() -> PyOrderbookLevels:
-    """A no-op delta payload for asks that won't affect a typical test orderbook.
-
-    Uses price=999.0 which is far ABOVE the test orderbook asks (~100.0).
-    With size=0 and being outside the ask range, this level will be ignored.
-    """
-    return PyOrderbookLevels.from_list([999.0], [0.0], [0])
-
-
-def _empty_bid_levels() -> PyOrderbookLevels:
-    """A no-op delta payload for bids that won't affect a typical test orderbook.
-
-    Uses price=1.0 which is far BELOW the test orderbook bids (~100.0).
-    With size=0 and being outside the bid range, this level will be ignored.
-    """
-    return PyOrderbookLevels.from_list([1.0], [0.0], [0])
-
-
 def _mk_book(num_levels: int = 64) -> PyAdvancedOrderbook:
     """Create a test orderbook with default settings."""
     return PyAdvancedOrderbook(
@@ -63,17 +44,6 @@ def _mk_book(num_levels: int = 64) -> PyAdvancedOrderbook:
         delta_sortedness=PyOrderbookSortedness.UNKNOWN,
         snapshot_sortedness=PyOrderbookSortedness.UNKNOWN,
     )
-
-
-def _bids_asks_arrays(book: PyAdvancedOrderbook) -> tuple[np.ndarray, np.ndarray]:
-    """Get bids and asks as numpy arrays."""
-    return np.asarray(book.get_bids_numpy()), np.asarray(book.get_asks_numpy())
-
-
-def _bbo_prices(book: PyAdvancedOrderbook) -> tuple[float, float]:
-    """Get best bid and ask prices."""
-    bids, asks = _bids_asks_arrays(book)
-    return float(bids["price"][0]), float(asks["price"][0])
 
 
 @pytest.fixture

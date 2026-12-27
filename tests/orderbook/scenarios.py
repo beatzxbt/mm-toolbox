@@ -235,6 +235,51 @@ def scenarios():
             delta(bids=[(p, 0.0, 0) for p, _, _ in BASE_BIDS]),
             bbo((106.0, 7.0, 9), (99.0, 8.0, 10)),
         ),
+        _trace(
+            "C8_deplete_both_sides_recover_deltas",
+            delta(
+                asks=[(p, 0.0, 0) for p, _, _ in BASE_ASKS],
+                bids=[(p, 0.0, 0) for p, _, _ in BASE_BIDS],
+            ),
+            delta(asks=[(106.0, 7.0, 9)], bids=[(99.0, 8.0, 10)]),
+            query("get_mid_price", expected=102.0),
+        ),
+        _trace(
+            "C8_deplete_both_sides_recover_bbo",
+            delta(
+                asks=[(p, 0.0, 0) for p, _, _ in BASE_ASKS],
+                bids=[(p, 0.0, 0) for p, _, _ in BASE_BIDS],
+            ),
+            bbo((106.0, 7.0, 9), (99.0, 8.0, 10)),
+            query("get_bbo_spread", expected=7.0),
+        ),
+        Scenario(
+            "C8_deplete_both_sides_zero_bbo_recover_deltas",
+            (
+                snapshot([(105.0, 5.0, 1)], [(100.0, 4.0, 2)]),
+                bbo((105.0, 0.0, 0), (100.0, 0.0, 0)),
+                delta(asks=[(106.0, 3.0, 4)], bids=[(99.0, 2.0, 5)]),
+                query("get_mid_price", expected=102.0),
+            ),
+        ),
+        Scenario(
+            "B0_initialize_fresh_book_via_bbo",
+            (
+                bbo((105.0, 15.0, 5), (100.0, 10.0, 1)),
+                query("get_mid_price", expected=102.0),
+                delta(asks=[(106.0, 25.0, 6)], bids=[(99.0, 20.0, 2)]),
+            ),
+        ),
+        Scenario(
+            "D0_deltas_before_init_ignored_then_bbo",
+            (
+                delta(asks=[(104.0, 9.0, 9)], bids=[(101.0, 8.0, 8)]),
+                bbo((105.0, 15.0, 5), (100.0, 10.0, 1)),
+                Event("clear"),
+                delta(asks=[(103.0, 7.0, 7)], bids=[(102.0, 6.0, 6)]),
+                bbo((107.0, 5.0, 2), (98.0, 4.0, 3)),
+            ),
+        ),
         Scenario(
             "C8_one_side_empty_other_side_changes_then_zero_bbo",
             (
@@ -361,6 +406,30 @@ def scenarios():
                     query("get_volume_weighted_mid_price", 2.5, True, expected=102.5),
                     query(
                         "get_volume_weighted_mid_price", 247.5, False, expected=102.5
+                    ),
+                ),
+            ),
+            Scenario(
+                "M3_subnormal_quote_size_underflow",
+                (
+                    snapshot([(105.0, 10.0, 1)], [(100.0, 10.0, 2)]),
+                    query(
+                        "get_volume_weighted_mid_price",
+                        1e-320,
+                        False,
+                        expected=102.5,
+                    ),
+                    query(
+                        "get_volume_weighted_mid_price",
+                        1e-322,
+                        False,
+                        expected=102.0,
+                    ),
+                    query(
+                        "get_volume_weighted_mid_price",
+                        5e-324,
+                        False,
+                        expected=102.0,
                     ),
                 ),
             ),
@@ -723,7 +792,18 @@ def scenarios():
 
 def numeric_scenarios():
     cases = []
-    for tick, lot in ((1.0, 1.0), (0.1, 0.01), (0.01, 0.001), (0.00001, 0.00000001)):
+    for tick, lot in (
+        (1.0, 1.0),
+        (0.1, 0.01),
+        (0.01, 0.001),
+        (0.00001, 0.00000001),
+        (0.9, 0.9),
+        (0.3, 0.3),
+        (0.45, 0.45),
+        (0.03, 0.03),
+        (0.6, 0.6),
+        (0.7, 0.7),
+    ):
 
         def raw(price, size, orders):
             return (
@@ -734,17 +814,64 @@ def numeric_scenarios():
 
         asks = [
             raw(p, q, n)
-            for p, q, n in [(105, 15, 5), (106, 25, 6), (107, 35, 7), (108, 45, 8)]
+            for p, q, n in [(105, 1, 5), (106, 2, 6), (107, 3, 7), (108, 4, 8)]
         ]
         bids = [
             raw(p, q, n)
-            for p, q, n in [(100, 10, 1), (99, 20, 2), (98, 30, 3), (97, 40, 4)]
+            for p, q, n in [(100, 1, 1), (99, 2, 2), (98, 3, 3), (97, 4, 4)]
         ]
         cases.append(
             Scenario(
                 f"N1_grid_{tick}_{lot}",
                 (
                     snapshot(asks, bids),
+                    query(
+                        "get_volume_weighted_mid_price",
+                        float(Decimal(1) * Decimal(str(lot))),
+                        True,
+                    ),
+                    query(
+                        "get_volume_weighted_mid_price",
+                        float(Decimal(3) * Decimal(str(lot))),
+                        True,
+                    ),
+                    query(
+                        "get_volume_weighted_mid_price",
+                        float(Decimal(10) * Decimal(str(lot))),
+                        True,
+                    ),
+                    query(
+                        "get_volume_weighted_mid_price",
+                        float(Decimal(11) * Decimal(str(lot))),
+                        True,
+                        expected=float("inf"),
+                    ),
+                    query(
+                        "get_price_impact",
+                        float(Decimal(1) * Decimal(str(lot))),
+                        True,
+                        True,
+                        expected=0.0,
+                    ),
+                    query(
+                        "get_price_impact",
+                        float(Decimal(3) * Decimal(str(lot))),
+                        True,
+                        True,
+                    ),
+                    query(
+                        "get_price_impact",
+                        float(Decimal(10) * Decimal(str(lot))),
+                        False,
+                        True,
+                    ),
+                    query(
+                        "get_price_impact",
+                        float(Decimal(11) * Decimal(str(lot))),
+                        False,
+                        True,
+                        expected=float("inf"),
+                    ),
                     delta([raw(105, 1, 9)], [raw(100, 3, 10)]),
                     query(
                         "get_volume_weighted_mid_price",
@@ -1009,14 +1136,15 @@ def numeric_scenarios():
                         # All other rows form a valid, sorted, uncrossed payload.
                         # Require the invalid field diagnostic so unrelated
                         # crossing or sort rejection cannot satisfy the test.
-                        rows = (
+                        rows: list[tuple[float, float, int]] = (
                             [(106.0, 7.0, 9), (107.0, 8.0, 10), (109.0, 9.0, 11)]
                             if side == "asks"
                             else [(100.0, 7.0, 9), (99.0, 8.0, 10), (98.0, 9.0, 11)]
                         )
-                        bad = list(rows[position])
-                        bad[field] = invalid
-                        rows[position] = tuple(bad)
+                        p, s, n = rows[position]
+                        rows[position] = (
+                            (invalid, s, n) if field == 0 else (p, invalid, n)
+                        )
                         event = Event(
                             kind,
                             tuple(rows) if side == "asks" else tuple(BASE_ASKS),

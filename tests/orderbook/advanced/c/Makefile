@@ -1,5 +1,5 @@
 # Makefile for C unit tests using µnit
-CC = gcc
+CC ?= gcc
 CFLAGS = -Wall -Wextra -std=c11 -I../../../../src/mm_toolbox/orderbook/advanced/c
 SRC_DIR = ../../../../src/mm_toolbox/orderbook/advanced/c
 

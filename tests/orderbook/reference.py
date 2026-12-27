@@ -6,7 +6,7 @@ ring buffers, insertion paths, caches, or production precision helpers.
 """
 
 from decimal import Decimal, ROUND_FLOOR
-from math import inf
+from math import inf, isfinite
 from fractions import Fraction
 
 Row = tuple[float, float, int]
@@ -57,6 +57,8 @@ class ReferenceBook:
         self._finish(asks, bids)
 
     def deltas(self, asks, bids):
+        if not self.initialized:
+            return
         ask_updates, bid_updates = self.normalize(asks), self.normalize(bids)
         # A one-sided feed cannot authoritatively erase the entire opposite side.
         if self.asks and self.bids:
@@ -134,6 +136,8 @@ class ReferenceBook:
             return bp > ask or ap < bid
         if name == "get_size_for_price_impact_bps":
             bps, buy, base = args
+            if not isfinite(bps):
+                raise ValueError("Invalid impact_bps; expected a finite value")
             if bps <= 0:
                 return 0.0
             anchor = ask if buy else bid
@@ -156,11 +160,19 @@ class ReferenceBook:
             )
         if name == "get_volume_weighted_mid_price":
             size, base = args
+            if not isfinite(size):
+                raise ValueError("Invalid size; expected a finite value")
             if size <= 0:
                 return self.query("get_mid_price")
             quantity = Fraction(str(size))
             if not base:
-                quantity /= Fraction((ask + bid) // 2) * Fraction(self.tick)
+                mid_ticks = (ask + bid) // 2
+                if mid_ticks == 0:
+                    raise ValueError("Cannot convert quote size with zero anchor price")
+                mid_price = float(mid_ticks * self.tick)
+                if size / mid_price == 0.0:
+                    return mid_price
+                quantity /= Fraction(mid_ticks) * Fraction(self.tick)
             notionals = []
             for side in ("asks", "bids"):
                 remaining, notional = quantity, Fraction(0)
@@ -174,11 +186,15 @@ class ReferenceBook:
             return float(sum(notionals) / (2 * quantity))
         if name == "get_price_impact":
             size, buy, base = args
+            if not isfinite(size):
+                raise ValueError("Invalid size; expected a finite value")
             if size <= 0:
                 return 0.0
             anchor = ask if buy else bid
             remaining = Fraction(str(size))
             if not base:
+                if anchor == 0:
+                    raise ValueError("Cannot convert quote size with zero anchor price")
                 remaining /= anchor * Fraction(self.tick)
             last = anchor
             for p, q, _ in self.integer_rows("asks" if buy else "bids"):

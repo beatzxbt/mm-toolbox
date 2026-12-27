@@ -59,23 +59,29 @@ cdef class CyAdvancedOrderbook:
 
     cdef void _ensure_entry_capacity(self, u64 required):
         cdef:
+            u64 max_entries = (<size_t>-1) // sizeof(OrderbookEntry)
             u64 new_capacity
             void* new_asks
             void* new_bids
 
         if required <= self._entry_buffer_capacity:
             return
+        if required > max_entries:
+            raise MemoryError("Requested entry buffer capacity exceeds addressable memory")
 
         new_capacity = self._entry_buffer_capacity
         while new_capacity < required:
+            if new_capacity > max_entries // 2:
+                new_capacity = required
+                break
             new_capacity *= 2
 
-        new_asks = realloc(self._ask_entry_buffer, new_capacity * sizeof(OrderbookEntry))
+        new_asks = realloc(self._ask_entry_buffer, <size_t>new_capacity * sizeof(OrderbookEntry))
         if new_asks == NULL:
             raise MemoryError("Failed to grow ask entry buffer")
         self._ask_entry_buffer = <OrderbookEntry*>new_asks
 
-        new_bids = realloc(self._bid_entry_buffer, new_capacity * sizeof(OrderbookEntry))
+        new_bids = realloc(self._bid_entry_buffer, <size_t>new_capacity * sizeof(OrderbookEntry))
         if new_bids == NULL:
             raise MemoryError("Failed to grow bid entry buffer")
         self._bid_entry_buffer = <OrderbookEntry*>new_bids
@@ -212,9 +218,13 @@ cdef class CyAdvancedOrderbook:
         )
 
     cdef OrderbookLevel get_bid(self, u64 index):
+        if index >= self._core.get_bids_data().num_levels:
+            raise IndexError(f"Bid index {index} out of range")
         return self._core._level_from_entry(self._core._bids.at(index))
 
     cdef OrderbookLevel get_ask(self, u64 index):
+        if index >= self._core.get_asks_data().num_levels:
+            raise IndexError(f"Ask index {index} out of range")
         return self._core._level_from_entry(self._core._asks.at(index))
 
     cdef u64 get_num_bids(self):

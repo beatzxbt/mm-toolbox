@@ -26,16 +26,22 @@ class PyOrderbookSortedness(IntEnum):
     BIDS_ASCENDING_ASKS_DESCENDING = 3
     BIDS_DESCENDING_ASKS_ASCENDING = 4
 
-cpdef CyOrderbookSortedness py_to_cy_orderbook_sortedness(object sortedness):
+cpdef CyOrderbookSortedness py_to_cy_orderbook_sortedness(object sortedness) except *:
     """Convert a Python-facing sortedness enum to a Cython-facing sortedness enum."""
-    if sortedness == PyOrderbookSortedness.UNKNOWN:
+    if isinstance(sortedness, bool) or not isinstance(sortedness, int):
+        raise ValueError(
+            f"Invalid sortedness; expected PyOrderbookSortedness but got {sortedness!r}"
+        )
+    if sortedness == 0:
         return CyOrderbookSortedness.UNKNOWN
-    if sortedness == PyOrderbookSortedness.ASCENDING:
+    if sortedness == 1:
         return CyOrderbookSortedness.ASCENDING
-    if sortedness == PyOrderbookSortedness.DESCENDING:
+    if sortedness == 2:
         return CyOrderbookSortedness.DESCENDING
-    if sortedness == PyOrderbookSortedness.BIDS_ASCENDING_ASKS_DESCENDING:
+    if sortedness == 3:
         return CyOrderbookSortedness.BIDS_ASCENDING_ASKS_DESCENDING
-    if sortedness == PyOrderbookSortedness.BIDS_DESCENDING_ASKS_ASCENDING:
+    if sortedness == 4:
         return CyOrderbookSortedness.BIDS_DESCENDING_ASKS_ASCENDING
-    return CyOrderbookSortedness.UNKNOWN
+    raise ValueError(
+        f"Invalid sortedness; expected value in 0..4 but got {sortedness!r}"
+    )

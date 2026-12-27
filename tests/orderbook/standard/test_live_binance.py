@@ -41,7 +41,11 @@ async def _fetch_exchange_filters(
         Tuple of (tick_size, lot_size).
     """
     url = "https://api.binance.com/api/v3/exchangeInfo"
-    async with session.get(url, params={"symbol": symbol}, timeout=15) as resp:
+    async with session.get(
+        url,
+        params={"symbol": symbol},
+        timeout=aiohttp.ClientTimeout(total=15),
+    ) as resp:
         resp.raise_for_status()
         payload = await resp.json()
 
@@ -84,7 +88,7 @@ async def _fetch_snapshot(
     async with session.get(
         url,
         params={"symbol": symbol, "limit": str(limit)},
-        timeout=20,
+        timeout=aiohttp.ClientTimeout(total=20),
     ) as resp:
         resp.raise_for_status()
         payload = await resp.json()
@@ -130,7 +134,7 @@ async def _capture_events(
     async with aiohttp.ClientSession(timeout=timeout) as session:
         tick_size, lot_size = await _fetch_exchange_filters(session, symbol)
 
-        ws_timeout = aiohttp.ClientWSTimeout(ws_receive=10.0)
+        ws_timeout = aiohttp.ClientWSTimeout(ws_receive=10.0)  # ty: ignore[unknown-argument]
         async with session.ws_connect(
             stream_url,
             heartbeat=20.0,
