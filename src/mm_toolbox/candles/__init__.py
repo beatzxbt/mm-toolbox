@@ -1,4 +1,8 @@
+"""Candle aggregation and processing functionality."""
+
+from .base import Trade as Trade, Candle as Candle
+from .multi import MultiCandles as MultiCandles
+from .price import PriceCandles as PriceCandles
 from .tick import TickCandles as TickCandles
-from .volume import VolumeCandles as VolumeCandles
 from .time import TimeCandles as TimeCandles
-from .multitrigger import MultiTriggerCandles as MultiTriggerCandles
+from .volume import VolumeCandles as VolumeCandles

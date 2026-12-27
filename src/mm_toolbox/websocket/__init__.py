@@ -1,15 +1,23 @@
-from .tools import VerifyWsPayload as VerifyWsPayload
-from .client import (
-    SingleWsConnection as SingleWsConnection,
-    WsStandard as WsStandard,
-    WsFast as WsFast,
-    WsPoolEvictionPolicy as WsPoolEvictionPolicy,
-)
+"""WebSocket connection management and pooling."""
 
-__all__ = [
-    "VerifyWsPayload",
-    "SingleWsConnection",
-    "WsPoolEvictionPolicy",
-    "WsFast",
-    "WsStandard",
-]
+from .connection import (
+    ConnectionState as ConnectionState,
+)
+from .connection import (
+    WsConnection as WsConnection,
+)
+from .connection import (
+    WsConnectionConfig as WsConnectionConfig,
+)
+from .pool import (
+    WsPool as WsPool,
+)
+from .pool import (
+    WsPoolConfig as WsPoolConfig,
+)
+from .protocol import (
+    WebsocketClient as WebsocketClient,
+)
+from .single import (
+    WsSingle as WsSingle,
+)

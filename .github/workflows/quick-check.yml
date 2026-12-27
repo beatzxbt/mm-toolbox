@@ -1,0 +1,42 @@
+name: Quick Check
+
+on:
+  push:
+    branches-ignore: [ master, main ]
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quick-check:
+    name: Quick validation
+    runs-on: ubuntu-latest
+    env:
+      UV_NO_SYNC: "1"
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Install uv
+      uses: astral-sh/setup-uv@v5
+      with:
+        version: "latest"
+        enable-cache: true
+
+    - name: Install dependencies
+      run: |
+        uv sync --locked --all-groups --no-install-project
+
+    - name: Run quick checks
+      run: |
+        uv run ruff format --check .
+        uv run ruff check .
+        make typecheck
+
+    - name: Test build
+      run: |
+        make build-lib
