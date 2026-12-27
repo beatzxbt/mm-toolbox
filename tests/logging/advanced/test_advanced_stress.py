@@ -8,16 +8,17 @@ run in the ordinary suite.
 from __future__ import annotations
 
 import gc
+from pathlib import Path
 import resource
 import threading
 
 import pytest
 
 import mm_toolbox.logging.advanced.worker as worker_module
-from mm_toolbox.logging.advanced import WorkerLogger
+from mm_toolbox.logging.advanced import MasterLogger, WorkerLogger
 from mm_toolbox.logging.advanced.config import LoggerConfig
 from mm_toolbox.logging.advanced.handlers.base import BaseLogHandler
-from mm_toolbox.logging.advanced.pylog import PyLog, PyLogLevel
+from mm_toolbox.logging.advanced.pylog import PyLog
 
 
 class CountingHandler(BaseLogHandler):
@@ -38,106 +39,177 @@ class CountingHandler(BaseLogHandler):
             self.count += len(logs)
 
 
-def _worker_push_logs(
-    handler: CountingHandler, num_logs: int, batch_size: int = 1000
+def _worker_emit_logs(
+    config: LoggerConfig,
+    name: str,
+    num_logs: int,
+    stats_out: list[dict[str, int]],
+    errors_out: list[BaseException],
+    lock: threading.Lock,
 ) -> None:
-    """Push logs to *handler* in batches from a worker thread.
-
-    Args:
-        handler: Target handler.
-        num_logs: Total number of logs to push.
-        batch_size: Number of logs per ``push()`` call.
-    """
-    config = LoggerConfig(str_format="%(message)s")
-    handler.add_primary_config(config)
-    for i in range(0, num_logs, batch_size):
-        batch = [
-            PyLog(j, b"name", PyLogLevel.INFO, b"msg")
-            for j in range(i, min(i + batch_size, num_logs))
-        ]
-        handler.push(batch)
+    """Emit *num_logs* through a real ``WorkerLogger`` over SHM on its own thread."""
+    worker = None
+    try:
+        worker = WorkerLogger(config=config, name=name)
+        payload = b"stress-msg"
+        for _ in range(num_logs):
+            worker.info(payload)
+    except BaseException as exc:
+        with lock:
+            errors_out.append(exc)
+    finally:
+        if worker is not None:
+            worker.shutdown()
+            with lock:
+                stats_out.append(worker.get_transport_stats())
 
 
 @pytest.mark.slow
 class TestStressHandlers:
-    """Layer 3 — Stress and load tests for logging handlers."""
+    """Layer 3 — Stress and load tests for the real Worker -> SHM -> Master -> Handler pipeline."""
 
-    def test_high_throughput_single_worker(self):
-        """Given one worker pushing 50 000 logs, every single log is received."""
+    def test_high_throughput_single_worker(self, tmp_path: Path):
+        """Given one worker emitting 50 000 logs over SHM, every single log is delivered."""
+        config = LoggerConfig(
+            path=str(tmp_path / "stress_single.shm"),
+            flush_interval_s=0.01,
+            max_batch_messages=2000,
+        )
         handler = CountingHandler()
+        master = MasterLogger(config=config, log_handlers=[handler])
         num_logs = 50_000
+        stats: list[dict[str, int]] = []
+        errors: list[BaseException] = []
+        lock = threading.Lock()
 
-        worker = threading.Thread(target=_worker_push_logs, args=(handler, num_logs))
-        worker.start()
-        worker.join(timeout=60.0)
+        worker_thread = threading.Thread(
+            target=_worker_emit_logs,
+            args=(config, "single-worker", num_logs, stats, errors, lock),
+        )
+        try:
+            worker_thread.start()
+            worker_thread.join(timeout=30.0)
+            assert not worker_thread.is_alive()
+        finally:
+            master.shutdown(timeout_s=5.0)
 
-        assert worker.is_alive() is False
+        assert not errors
+        assert len(stats) == 1
+        assert stats[0]["rejected_messages"] == 0
+        assert stats[0]["transport_errors"] == 0
+        assert stats[0]["overwritten_batches"] == 0
         assert handler.count == num_logs
-        handler.close()
 
-    def test_high_throughput_multiple_workers(self):
-        """Given ten workers each pushing 10 000 logs, the total received equals 100 000.
-
-        This catches race conditions in handler buffer or accounting logic.
-        """
+    def test_high_throughput_multiple_workers(self, tmp_path: Path):
+        """Given eight worker threads emitting 10 000 logs each over SHM, all 80 000 arrive."""
+        config = LoggerConfig(
+            path=str(tmp_path / "stress_multi.shm"),
+            flush_interval_s=0.01,
+            max_batch_messages=1000,
+        )
         handler = CountingHandler()
-        num_workers = 10
+        master = MasterLogger(config=config, log_handlers=[handler])
+        num_workers = 8
         logs_per_worker = 10_000
+        stats: list[dict[str, int]] = []
+        errors: list[BaseException] = []
+        lock = threading.Lock()
         workers: list[threading.Thread] = []
 
-        for _ in range(num_workers):
-            t = threading.Thread(
-                target=_worker_push_logs, args=(handler, logs_per_worker)
-            )
-            workers.append(t)
-            t.start()
+        try:
+            for idx in range(num_workers):
+                t = threading.Thread(
+                    target=_worker_emit_logs,
+                    args=(
+                        config,
+                        f"worker-{idx}",
+                        logs_per_worker,
+                        stats,
+                        errors,
+                        lock,
+                    ),
+                )
+                workers.append(t)
+                t.start()
 
-        for t in workers:
-            t.join(timeout=30.0)
+            for t in workers:
+                t.join(timeout=30.0)
+                assert not t.is_alive()
+        finally:
+            master.shutdown(timeout_s=5.0)
 
-        for t in workers:
-            assert t.is_alive() is False
-
+        assert not errors
+        assert len(stats) == num_workers
+        assert all(s["rejected_messages"] == 0 for s in stats)
+        assert all(s["transport_errors"] == 0 for s in stats)
+        assert all(s["overwritten_batches"] == 0 for s in stats)
         assert handler.count == num_workers * logs_per_worker
-        handler.close()
 
-    def test_burst_load(self):
-        """Given a single 1 000 000-log batch, it is processed without error or timeout."""
+    def test_burst_load(self, tmp_path: Path):
+        """Given a 100 000-log burst through SHM, all records drain without error."""
+        config = LoggerConfig(
+            path=str(tmp_path / "stress_burst.shm"),
+            flush_interval_s=0.01,
+            max_batch_messages=5000,
+        )
         handler = CountingHandler()
-        num_logs = 1_000_000
+        master = MasterLogger(config=config, log_handlers=[handler])
+        worker = None
+        num_logs = 100_000
+        try:
+            worker = WorkerLogger(config=config, name="burst-worker")
+            payload = b"burst"
+            for _ in range(num_logs):
+                worker.info(payload)
+        finally:
+            if worker is not None:
+                worker.shutdown()
+            master.shutdown(timeout_s=5.0)
 
-        logs = [PyLog(i, b"name", PyLogLevel.INFO, b"msg") for i in range(num_logs)]
-        handler.push(logs)
+        assert worker is not None
+        stats = worker.get_transport_stats()
+        assert stats["rejected_messages"] == 0
+        assert stats["transport_errors"] == 0
+        if stats["overwritten_batches"] == 0:
+            assert handler.count == num_logs
+        else:
+            assert handler.count > 0
 
-        assert handler.count == num_logs
-        handler.close()
-
-    def test_memory_stability(self):
-        """Given 10 × 10 000-log batches, RSS growth stays below 5×.
-
-        A large growth would indicate a memory leak in the handler's internal
-        buffers or future-tracking lists.
-        """
+    def test_memory_stability(self, tmp_path: Path):
+        """Given repeated 10 000-log rounds over SHM, RSS growth stays bounded."""
+        config = LoggerConfig(
+            path=str(tmp_path / "stress_memory.shm"),
+            flush_interval_s=0.01,
+            max_batch_messages=2000,
+        )
         handler = CountingHandler()
-        num_logs = 10_000
+        master = MasterLogger(config=config, log_handlers=[handler])
+        worker = None
+        rounds = 6
+        logs_per_round = 10_000
+        try:
+            worker = WorkerLogger(config=config, name="mem-worker")
+            for _ in range(logs_per_round):
+                worker.info(b"warmup-payload")
+            gc.collect()
+            mem_after_warmup = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
 
-        logs = [PyLog(i, b"name", PyLogLevel.INFO, b"msg") for i in range(num_logs)]
-        handler.push(logs)
-        gc.collect()
-        mem_after_warmup = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            for _ in range(rounds - 1):
+                for _ in range(logs_per_round):
+                    worker.info(b"steady-payload")
+            gc.collect()
+            mem_after_main = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        finally:
+            if worker is not None:
+                worker.shutdown()
+            master.shutdown(timeout_s=5.0)
 
-        for _ in range(9):
-            logs = [PyLog(i, b"name", PyLogLevel.INFO, b"msg") for i in range(num_logs)]
-            handler.push(logs)
-
-        gc.collect()
-        mem_after_main = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-
+        assert worker is not None
+        assert worker.get_transport_stats()["transport_errors"] == 0
+        assert handler.count > 0
         if mem_after_warmup > 0:
             growth = (mem_after_main - mem_after_warmup) / mem_after_warmup
             assert growth < 5.0
-
-        handler.close()
 
 
 class FakeTransport:

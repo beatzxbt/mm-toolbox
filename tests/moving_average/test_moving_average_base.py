@@ -8,7 +8,22 @@ for SMA/WMA, and historical value storage/retrieval.
 import numpy as np
 import pytest
 
-from mm_toolbox.moving_average import SimpleMovingAverage, WeightedMovingAverage
+from mm_toolbox.moving_average import (
+    ExponentialMovingAverage,
+    SimpleMovingAverage,
+    TimeExponentialMovingAverage,
+    WeightedMovingAverage,
+)
+from mm_toolbox.moving_average.base import MovingAverage
+from .tema_clock import set_time_ns, update_at
+
+ALL_MA_CLASSES: tuple[type[MovingAverage], ...] = (
+    SimpleMovingAverage,
+    WeightedMovingAverage,
+    ExponentialMovingAverage,
+    TimeExponentialMovingAverage,
+)
+ALL_MA_NAMES = ("SMA", "WMA", "EMA", "TEMA")
 
 
 class TestMovingAverageWindowValidation:
@@ -122,3 +137,64 @@ class TestMovingAverageHistoricalValues:
         assert ma.get_value() == pytest.approx(result, abs=1e-12)
         ma.update(4.0)
         assert ma.get_value() == pytest.approx(3.0, abs=1e-12)
+
+    @pytest.mark.parametrize("ma_cls", ALL_MA_CLASSES, ids=ALL_MA_NAMES)
+    def test_output_ringbuffer_wrap_and_mutation_isolation(
+        self, ma_cls: type[MovingAverage]
+    ):
+        """Output history wraps at next power of two and ``get_values()`` returns an isolated copy."""
+        # window=3 rounds ringbuffer capacity up to 4.
+        ma = ma_cls(window=3)
+        init = np.array([1.0, 2.0, 3.0], dtype=np.float64)
+        first = ma.initialize(init)
+        if isinstance(ma, TimeExponentialMovingAverage):
+            set_time_ns(ma, 1_000_000_000)
+
+        produced = [first]
+        for step in range(1, 10):
+            sample = float(step + 3)
+            if isinstance(ma, TimeExponentialMovingAverage):
+                out = update_at(ma, sample, (step + 1) * 1_000_000_000)
+            else:
+                out = ma.update(sample)
+            produced.append(out)
+
+        assert len(ma) == 4
+        snapshot = ma.get_values()
+        np.testing.assert_array_equal(snapshot, produced[-4:])
+
+        # Mutating the returned array must not corrupt internal ringbuffer storage.
+        snapshot[:] = -999.0
+        np.testing.assert_array_equal(ma.get_values(), produced[-4:])
+
+
+class TestMovingAverageBaseContract:
+    """Layer 1 — Abstract base class contract and ``new_val`` keyword signature."""
+
+    def test_base_class_methods_raise_not_implemented(self):
+        """Calling abstract methods on ``MovingAverage`` directly raises ``NotImplementedError``."""
+        base = MovingAverage(window=3)
+        with pytest.raises(NotImplementedError):
+            base.initialize(np.array([1.0, 2.0, 3.0]))
+        with pytest.raises(NotImplementedError):
+            base.next(1.0)
+        with pytest.raises(NotImplementedError):
+            base.next(new_val=1.0)
+        with pytest.raises(NotImplementedError):
+            base.update(1.0)
+        with pytest.raises(NotImplementedError):
+            base.update(new_val=1.0)
+
+    @pytest.mark.parametrize("ma_cls", ALL_MA_CLASSES, ids=ALL_MA_NAMES)
+    def test_concrete_subclasses_accept_new_val_keyword(
+        self, ma_cls: type[MovingAverage]
+    ):
+        """All concrete moving averages accept ``new_val=`` as a keyword argument."""
+        ma = ma_cls(window=3)
+        ma.initialize(np.array([1.0, 2.0, 3.0], dtype=np.float64))
+        projected = ma.next(new_val=4.0)
+        updated = ma.update(new_val=4.0)
+        assert np.isfinite(projected)
+        assert np.isfinite(updated)
+        if not isinstance(ma, TimeExponentialMovingAverage):
+            assert projected == pytest.approx(updated, abs=1e-12)

@@ -4,23 +4,28 @@ Lightweight per-thread logger that batches messages and forwards them
 via shared memory to the MasterLogger.  Enforces a singleton per thread.
 """
 
+import contextlib
 import errno
 import os
+import struct
 import sys
 import threading
+import time
 
 from libc.stdint cimport (
-    uint8_t as u8, 
-    uint32_t as u32, 
+    uint8_t as u8,
+    uint32_t as u32,
     uint64_t as u64,
 )
 
 from mm_toolbox.time.time cimport time_ns
 from mm_toolbox.ringbuffer.shm.mpsc import ShmMpscProducer
 
+_SHM_MPSC_PRODUCER_TYPE = ShmMpscProducer
+
 from mm_toolbox.logging.advanced.log cimport CLogLevel
 from mm_toolbox.logging.advanced.protocol cimport (
-    BinaryWriter, 
+    BinaryWriter,
     MessageType
 )
 
@@ -31,12 +36,52 @@ from mm_toolbox.logging.advanced.config import _producer_ring_count
 # Per-thread singleton guard
 _worker_logger_local = threading.local()
 
+_MPSC_SHM_MAGIC = 0x3253484D50
+
 
 def _write_transport_diagnostic(name: bytes, message: str) -> None:
     """Write transport loss details where they remain visible without handlers."""
     worker_name = name.decode("utf-8", errors="replace")
     sys.stderr.write(f"[WorkerLogger {worker_name}] {message}\n")
     sys.stderr.flush()
+
+
+def _attach_shm_producer(path, capacity_bytes, num_rings):
+    """Attach to an existing SHM ring, retrying briefly if its creator is still initializing it."""
+    cdef int attempt
+    for attempt in range(5):
+        try:
+            return ShmMpscProducer(
+                path=path,
+                capacity_bytes=capacity_bytes,
+                num_rings=num_rings,
+                create=False,
+            )
+        except RuntimeError as exc:
+            msg = str(exc)
+            transient = (
+                "too small" in msg
+                or "header mismatch" in msg
+                or "sub-header invalid" in msg
+            )
+            if not transient or attempt == 4:
+                raise
+            time.sleep(0.005)
+
+
+def _read_shm_ring_capacity(str path, object expected_num_rings):
+    """Read the actual per-shard capacity from an attached SHM global header."""
+    try:
+        with open(path, "rb") as fh:
+            header = fh.read(24)
+    except OSError:
+        return None
+    if len(header) < 24:
+        return None
+    magic, num_rings, ring_capacity = struct.unpack("<QQQ", header)
+    if magic == _MPSC_SHM_MAGIC and num_rings == expected_num_rings and ring_capacity >= 8:
+        return int(ring_capacity)
+    return None
 
 
 cdef class WorkerLogger:
@@ -59,8 +104,8 @@ cdef class WorkerLogger:
     """
 
     def __cinit__(
-        self, 
-        LoggerConfig config=None, 
+        self,
+        LoggerConfig config=None,
         str name=None,
     ):
         """Initialize the worker logger.
@@ -71,12 +116,16 @@ cdef class WorkerLogger:
 
         Raises:
             RuntimeError: If another WorkerLogger is already active in this thread.
+            ValueError: If the attached SHM shard capacity is too small for any log record.
         """
         cdef int producer_ring_count
+        cdef object actual_ring_capacity
+        cdef object total_capacity
+        cdef object num_rings
         cdef u64 ring_budget
         cdef object record_budget
 
-        self._config = config if config else LoggerConfig() 
+        self._config = config if config else LoggerConfig()
 
         self._name = (name if name else f"WORKER{os.getpid()}").encode('utf-8')
         self._len_name = len(self._name)
@@ -90,6 +139,9 @@ cdef class WorkerLogger:
         self._overwrite_events = 0
         self._batch_writer = BinaryWriter(initial_capacity=1*1024*1024)  # 1MB baseline
         self._batch_lock = threading.Lock()
+        self._shutdown_lock = threading.Lock()
+        self._shutdown_done = threading.Event()
+        self._shutdown_started = False
 
         # Singleton guard: only one WorkerLogger per thread
         if hasattr(_worker_logger_local, 'logger'):
@@ -104,11 +156,10 @@ cdef class WorkerLogger:
 
         # Try to attach to existing SHM ring first; create if not exists
         try:
-            self._transport = ShmMpscProducer(
-                path=self._config.path,
-                capacity_bytes=self._config.shm_capacity_bytes,
-                num_rings=producer_ring_count,
-                create=False,
+            self._transport = _attach_shm_producer(
+                self._config.path,
+                self._config.shm_capacity_bytes,
+                producer_ring_count,
             )
         except OSError as exc:
             if exc.errno != errno.ENOENT:
@@ -124,20 +175,40 @@ cdef class WorkerLogger:
             except FileExistsError:
                 # Another first producer created the mapping after our attach
                 # attempt. Reattach and claim an independent shard.
-                self._transport = ShmMpscProducer(
-                    path=self._config.path,
-                    capacity_bytes=self._config.shm_capacity_bytes,
-                    num_rings=producer_ring_count,
-                    create=False,
+                self._transport = _attach_shm_producer(
+                    self._config.path,
+                    self._config.shm_capacity_bytes,
+                    producer_ring_count,
                 )
 
         # The wire header needs 21 bytes plus the worker name beyond records.
-        # Use the conservative configured capacity per shard so a batch cannot
-        # grow beyond what the claimed ring is guaranteed to hold.
-        ring_budget = self._config.shm_capacity_bytes // self._transport.num_rings
+        # Prefer the attached transport's actual shard capacity over the
+        # caller's configured capacity so mismatched worker configs stay safe.
+        num_rings = max(1, int(getattr(self._transport, "num_rings", 1)))
+        actual_ring_capacity = getattr(self._transport, "ring_capacity", None)
+        if actual_ring_capacity is None:
+            actual_ring_capacity = getattr(self._transport, "per_ring_capacity", None)
+        if actual_ring_capacity is None and isinstance(self._transport, _SHM_MPSC_PRODUCER_TYPE):
+            actual_ring_capacity = _read_shm_ring_capacity(self._config.path, num_rings)
+        if actual_ring_capacity is not None:
+            ring_budget = <u64>max(1, int(actual_ring_capacity))
+        else:
+            total_capacity = getattr(self._transport, "capacity_bytes", None)
+            if total_capacity is None:
+                total_capacity = self._config.shm_capacity_bytes
+            ring_budget = <u64>max(1, int(total_capacity) // num_rings)
+
         # Eight bytes are reserved for the outer ring record length; its
         # capacity is aligned, so payloads within this bound also fit padding.
-        record_budget = max(0, int(ring_budget) - (8 + 21 + self._len_name))
+        record_budget = int(ring_budget) - (8 + 21 + self._len_name)
+        if record_budget < 13:
+            with contextlib.suppress(Exception):
+                self._transport.close()
+            self._transport = None
+            raise ValueError(
+                f"SHM shard capacity ({ring_budget} bytes) is too small for worker "
+                f"name ({self._len_name} bytes) and minimum log record (13 bytes)"
+            )
         self._max_batch_data_bytes = <u32>min(
             self._config.max_batch_bytes,
             record_budget,
@@ -146,11 +217,17 @@ cdef class WorkerLogger:
         
         self._stop_event = threading.Event()
         
-        self._timed_operations_thread = threading.Thread(
-            target=self._timed_operations,
-            daemon=True
-        )
-        self._timed_operations_thread.start()
+        try:
+            self._timed_operations_thread = threading.Thread(
+                target=self._timed_operations,
+                daemon=True
+            )
+            self._timed_operations_thread.start()
+        except Exception:
+            with contextlib.suppress(Exception):
+                self._transport.close()
+            self._transport = None
+            raise
 
         # Register this logger for the current thread
         _worker_logger_local.logger = self
@@ -168,8 +245,11 @@ cdef class WorkerLogger:
             if self._stop_event.wait(self._config.flush_interval_s):
                 break
             try:
-                if self._num_pending_logs > 0:
-                    self._flush_logs()
+                with self._batch_lock:
+                    if self._stop_event.is_set():
+                        break
+                    if self._num_pending_logs > 0:
+                        self._flush_logs_locked()
             except Exception as exc:
                 _write_transport_diagnostic(
                     self._name,
@@ -200,6 +280,8 @@ cdef class WorkerLogger:
         cdef u64 time_now_ns
         cdef u64 record_size
         with self._batch_lock:
+            if self._stop_event.is_set():
+                return
             record_size = 13 + <u64>message_len
             if record_size > self._max_batch_data_bytes:
                 self._rejected_messages += 1
@@ -302,6 +384,8 @@ cdef class WorkerLogger:
         Args:
             msg_bytes (bytes): UTF-8 encoded message payload.
         """
+        if msg_bytes is None:
+            raise TypeError("msg_bytes must be bytes, not None")
         if not self._stop_event.is_set() and CLogLevel.TRACE >= self._config.base_level:
             self._add_log_to_batch(CLogLevel.TRACE, len(msg_bytes), <unsigned char*>msg_bytes)
 
@@ -311,6 +395,8 @@ cdef class WorkerLogger:
         Args:
             msg_bytes (bytes): UTF-8 encoded message payload.
         """
+        if msg_bytes is None:
+            raise TypeError("msg_bytes must be bytes, not None")
         if not self._stop_event.is_set() and CLogLevel.DEBUG >= self._config.base_level:
             self._add_log_to_batch(CLogLevel.DEBUG, len(msg_bytes), <unsigned char*>msg_bytes)
     
@@ -320,6 +406,8 @@ cdef class WorkerLogger:
         Args:
             msg_bytes (bytes): UTF-8 encoded message payload.
         """
+        if msg_bytes is None:
+            raise TypeError("msg_bytes must be bytes, not None")
         if not self._stop_event.is_set() and CLogLevel.INFO >= self._config.base_level:
             self._add_log_to_batch(CLogLevel.INFO, len(msg_bytes), <unsigned char*>msg_bytes)
     
@@ -329,6 +417,8 @@ cdef class WorkerLogger:
         Args:
             msg_bytes (bytes): UTF-8 encoded message payload.
         """
+        if msg_bytes is None:
+            raise TypeError("msg_bytes must be bytes, not None")
         if not self._stop_event.is_set() and CLogLevel.WARNING >= self._config.base_level:
             self._add_log_to_batch(CLogLevel.WARNING, len(msg_bytes), <unsigned char*>msg_bytes)
     
@@ -338,6 +428,8 @@ cdef class WorkerLogger:
         Args:
             msg_bytes (bytes): UTF-8 encoded message payload.
         """
+        if msg_bytes is None:
+            raise TypeError("msg_bytes must be bytes, not None")
         if not self._stop_event.is_set() and CLogLevel.ERROR >= self._config.base_level:
             self._add_log_to_batch(CLogLevel.ERROR, len(msg_bytes), <unsigned char*>msg_bytes)
 
@@ -347,48 +439,64 @@ cdef class WorkerLogger:
         Performs a final flush, stops the background thread, and removes
         the thread-local singleton registration.
         """
-        if self._stop_event.is_set():
-            return
-        
-        if self._config.emit_internal:
-            try:
-                self.debug(msg_bytes=f"Shutting down worker logger; name: {self._name.decode()}".encode('utf-8'))
-            except Exception:
-                pass
-        
-        self._stop_event.set()
-        
-        # Final flush, having kept self._stop_event clear until this 
-        # point ensures that no more logs will be added into the batch.
-        try:
-            self._flush_logs()
-        except Exception as exc:
-            with self._batch_lock:
-                self._transport_errors += 1
-                self._rejected_messages += self._num_pending_logs
-                self._batch_writer.reset()
-                self._num_pending_logs = 0
-            _write_transport_diagnostic(
-                self._name,
-                f"discarded pending batch during shutdown after transport error: {exc}",
-            )
-        
-        # Wait for thread and cleanup
-        try:
-            self._timed_operations_thread.join()
-        except Exception as exc:
-            self._transport_errors += 1
-            _write_transport_diagnostic(self._name, f"flush thread join failed: {exc}")
-        
-        try:
-            self._transport.close()
-        except Exception as exc:
-            self._transport_errors += 1
-            _write_transport_diagnostic(self._name, f"transport close failed: {exc}")
+        cdef bint is_initiator = False
+        with self._shutdown_lock:
+            if not self._shutdown_started:
+                self._shutdown_started = True
+                is_initiator = True
 
-        # Remove singleton registration — MUST always run
-        if hasattr(_worker_logger_local, 'logger'):
-            delattr(_worker_logger_local, 'logger')
+        if not is_initiator:
+            if self._timed_operations_thread is not threading.current_thread():
+                self._shutdown_done.wait()
+            if getattr(_worker_logger_local, 'logger', None) is self:
+                delattr(_worker_logger_local, 'logger')
+            return
+
+        try:
+            if self._config.emit_internal:
+                try:
+                    self.debug(msg_bytes=f"Shutting down worker logger; name: {self._name.decode()}".encode('utf-8'))
+                except Exception:
+                    pass
+
+            self._stop_event.set()
+
+            # Final flush: _stop_event is set, so any _add_log_to_batch entering
+            # _batch_lock after this flush will immediately return.
+            try:
+                self._flush_logs()
+            except Exception as exc:
+                with self._batch_lock:
+                    self._transport_errors += 1
+                    self._rejected_messages += self._num_pending_logs
+                    self._batch_writer.reset()
+                    self._num_pending_logs = 0
+                _write_transport_diagnostic(
+                    self._name,
+                    f"discarded pending batch during shutdown after transport error: {exc}",
+                )
+
+            # Wait for thread and cleanup
+            if self._timed_operations_thread is not threading.current_thread():
+                try:
+                    self._timed_operations_thread.join()
+                except Exception as exc:
+                    with self._batch_lock:
+                        self._transport_errors += 1
+                    _write_transport_diagnostic(self._name, f"flush thread join failed: {exc}")
+
+            try:
+                self._transport.close()
+            except Exception as exc:
+                with self._batch_lock:
+                    self._transport_errors += 1
+                _write_transport_diagnostic(self._name, f"transport close failed: {exc}")
+
+            # Remove singleton registration only if it belongs to this worker
+            if getattr(_worker_logger_local, 'logger', None) is self:
+                delattr(_worker_logger_local, 'logger')
+        finally:
+            self._shutdown_done.set()
 
     cpdef bint is_running(self):
         """Check whether the logger is active.

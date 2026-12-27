@@ -49,6 +49,9 @@ static inline double orderbook_canonical_scale(double scale) {
 }
 
 static inline uint64_t orderbook_floor_grid(double raw, double scale) {
+    if (scale <= 0.0 || !isfinite(scale) || !isfinite(raw) || raw < 0.0) {
+        return 0;
+    }
     scale = orderbook_canonical_scale(scale);
     double value = raw * scale;
     if (!isfinite(value) || value < 0.0 || value >= 18446744073709551616.0) {
@@ -90,8 +93,13 @@ static inline uint64_t size_to_lot(double size, double lot_size_recip) {
 }
 
 static inline double tick_to_price(uint64_t tick, double tick_size) {
-    return tick_size < 1.0 ? (double)tick / orderbook_canonical_scale(1.0 / tick_size)
-                           : (double)tick * tick_size;
+    if (tick_size < 1.0) {
+        double scale = orderbook_canonical_scale(1.0 / tick_size);
+        if (isfinite(scale) && scale < 4503599627370496.0 && scale == floor(scale)) {
+            return (double)tick / scale;
+        }
+    }
+    return (double)tick * tick_size;
 }
 
 static inline double lot_to_size(uint64_t lot, double lot_size) {

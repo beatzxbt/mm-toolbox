@@ -178,9 +178,13 @@ int c_time_iso8601(double timestamp, char* buf, size_t buf_size) {
             return -1;
         }
         
-        /* Convert nanoseconds to days + remainder */
+        /* Convert nanoseconds to days + non-negative remainder */
         int64_t days_since_epoch = nanoseconds / NS_IN_DAY;
         int64_t remainder_ns = nanoseconds % NS_IN_DAY;
+        if (remainder_ns < 0) {
+            remainder_ns += NS_IN_DAY;
+            days_since_epoch -= 1;
+        }
         
         /* Manual date arithmetic (Fliegel-Van Flandern algorithm) */
         int64_t z = days_since_epoch + 719468;
@@ -224,16 +228,19 @@ int c_time_iso8601(double timestamp, char* buf, size_t buf_size) {
         struct tm* result;
         
         if (timestamp >= 1e18) {
-            seconds = (time_t)(timestamp / 1e9);
-            fractional_part = (int)((int64_t)timestamp % 1000000000);
+            int64_t ts_int = (int64_t)timestamp;
+            seconds = (time_t)(ts_int / 1000000000LL);
+            fractional_part = (int)(ts_int % 1000000000LL);
             snprintf(fractional_str, sizeof(fractional_str), "%09d", fractional_part);
         } else if (timestamp >= 1e15) {
-            seconds = (time_t)(timestamp / 1e6);
-            fractional_part = (int)((int64_t)timestamp % 1000000);
+            int64_t ts_int = (int64_t)timestamp;
+            seconds = (time_t)(ts_int / 1000000LL);
+            fractional_part = (int)(ts_int % 1000000LL);
             snprintf(fractional_str, sizeof(fractional_str), "%06d", fractional_part);
         } else if (timestamp >= 1e12) {
-            seconds = (time_t)(timestamp / 1e3);
-            fractional_part = (int)((int64_t)timestamp % 1000);
+            int64_t ts_int = (int64_t)timestamp;
+            seconds = (time_t)(ts_int / 1000LL);
+            fractional_part = (int)(ts_int % 1000LL);
             snprintf(fractional_str, sizeof(fractional_str), "%03d", fractional_part);
         } else {
             /* Split at the mathematical floor so pre-epoch fractions remain
@@ -245,8 +252,18 @@ int c_time_iso8601(double timestamp, char* buf, size_t buf_size) {
                 whole_seconds >= 9223372036854775808.0) {
                 return -1;
             }
-            seconds = (time_t)(int64_t)whole_seconds;
+            int64_t sec_i64 = (int64_t)whole_seconds;
             fractional_part = (int)(fractional_seconds * 1000.0);
+            if (fractional_part >= 1000) {
+                fractional_part = 0;
+                if (sec_i64 == INT64_MAX) {
+                    return -1;
+                }
+                sec_i64 += 1;
+            } else if (fractional_part < 0) {
+                fractional_part = 0;
+            }
+            seconds = (time_t)sec_i64;
             snprintf(fractional_str, sizeof(fractional_str), "%03d", fractional_part);
         }
         

@@ -7,8 +7,10 @@ These are Layer 2 (composite) tests executed via the compiled Cython test module
 
 from __future__ import annotations
 
+from importlib import import_module
 import os
 import sys
+from typing import Any
 
 import pytest
 
@@ -19,7 +21,7 @@ if test_dir not in sys.path:
     sys.path.insert(0, test_dir)
 
 try:
-    import cython_test_ladder as _native
+    _native: Any = import_module("cython_test_ladder")
 except ImportError as e:
     pytest.skip(f"Native Cython test module not built: {e}", allow_module_level=True)
 
@@ -95,6 +97,11 @@ def test_ladder_roll_right_in_middle():
     _native.test_ladder_roll_right_in_middle()
 
 
+def test_ladder_roll_right_uses_prefix_shift():
+    """Given front-side middle insertion on wrapped ladder, When rolling right, Then shifts prefix."""
+    _native.test_ladder_roll_right_uses_prefix_shift()
+
+
 def test_ladder_roll_right_at_max_capacity():
     """Given full ladder, When rolling right at max capacity, Then handles correctly."""
     _native.test_ladder_roll_right_at_max_capacity()
@@ -109,6 +116,11 @@ def test_ladder_roll_left_at_start():
 def test_ladder_roll_left_in_middle():
     """Given deletion in middle, When rolling left, Then elements shifted."""
     _native.test_ladder_roll_left_in_middle()
+
+
+def test_ladder_roll_left_uses_prefix_shift():
+    """Given front-side middle deletion on wrapped ladder, When rolling left, Then shifts prefix."""
+    _native.test_ladder_roll_left_uses_prefix_shift()
 
 
 def test_ladder_roll_left_at_end():

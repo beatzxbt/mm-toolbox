@@ -344,7 +344,7 @@ async def run_feeds(
                     name,
                     connection_count,
                     process,
-                    subscription.request_id if subscriptions is not None else None,
+                    subscription.request_id if subscription is not None else None,
                 )
             )
             for (client, name, process), connection_count, subscription in zip(

@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+import numpy.typing as npt
 
 try:
     from benchmarks.core import (
@@ -59,10 +60,10 @@ class RoundingBenchmark(BenchmarkRunner[RoundingBenchmarkConfig]):
 
     def __init__(self, config: RoundingBenchmarkConfig) -> None:
         super().__init__(config)
-        self._scalar_prices: np.ndarray | None = None
-        self._scalar_sizes: np.ndarray | None = None
-        self._vector_prices: np.ndarray | None = None
-        self._vector_sizes: np.ndarray | None = None
+        self._scalar_prices: npt.NDArray[np.float64] = np.empty(0, dtype=np.float64)
+        self._scalar_sizes: npt.NDArray[np.float64] = np.empty(0, dtype=np.float64)
+        self._vector_prices: npt.NDArray[np.float64] = np.empty(0, dtype=np.float64)
+        self._vector_sizes: npt.NDArray[np.float64] = np.empty(0, dtype=np.float64)
         self._price_index: int = 0
         self._size_index: int = 0
 

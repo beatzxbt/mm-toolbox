@@ -13,8 +13,8 @@ cdef class MovingAverage:
     # def                   __init__(self, int window, bint is_fast=False)
 
     cpdef double            initialize(self, cnp.ndarray values)
-    cpdef double            next(self, double value) 
-    cpdef double            update(self, double value)
+    cpdef double            next(self, double new_val)
+    cpdef double            update(self, double new_val)
     cpdef double            get_value(self)
     cpdef cnp.ndarray       get_values(self)
 

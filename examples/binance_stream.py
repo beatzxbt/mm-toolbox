@@ -25,6 +25,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+from pathlib import Path
 from typing import Any
 
 import msgspec
@@ -47,20 +48,21 @@ from mm_toolbox.ringbuffer.shm.spsc import (
 from mm_toolbox.rounding import Rounder, RounderConfig
 from mm_toolbox.websocket import WsConnectionConfig, WsSingle
 
-if __package__:
-    from ._stream_guard import (
-        FeedSubscription,
+try:
+    from examples._stream_guard import (
         FeedIntegrityError,
+        FeedSubscription,
         assert_no_receive_loss,
         assert_no_transport_loss,
         consume_batch,
         forward_message,
         run_feeds,
     )
-else:
-    from _stream_guard import (
-        FeedSubscription,
+except ModuleNotFoundError:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from examples._stream_guard import (
         FeedIntegrityError,
+        FeedSubscription,
         assert_no_receive_loss,
         assert_no_transport_loss,
         consume_batch,
@@ -504,28 +506,21 @@ class BinanceDataProcessor:
 
         # Check if a new candle was completed
         if len(self.time_candles) > 0:
-            current_candle = self.time_candles[-1]
-            current_open_time = current_candle.open_time_ms
-            if (
-                current_open_time != self._last_candle_timestamp
-                and self._last_candle_timestamp >= 0
-            ):
-                # New candle bucket started, previous one is complete
-                if len(self.time_candles) > 1:
-                    completed_candle = self.time_candles[-2]
-                    if completed_candle.num_trades > 0:
-                        self.logger.info(
-                            f"1s Candle: O={completed_candle.open_price:.2f} "
-                            f"H={completed_candle.high_price:.2f} "
-                            f"L={completed_candle.low_price:.2f} "
-                            f"C={completed_candle.close_price:.2f} "
-                            f"VWAP={completed_candle.vwap:.2f} "
-                            f"| Trades={completed_candle.num_trades} "
-                            f"| Vol={completed_candle.buy_size + completed_candle.sell_size:.4f}".encode(
-                                "utf-8"
-                            )
+            completed_candle = self.time_candles[-1]
+            if completed_candle.open_time_ms != self._last_candle_timestamp:
+                if completed_candle.num_trades > 0:
+                    self.logger.info(
+                        f"1s Candle: O={completed_candle.open_price:.2f} "
+                        f"H={completed_candle.high_price:.2f} "
+                        f"L={completed_candle.low_price:.2f} "
+                        f"C={completed_candle.close_price:.2f} "
+                        f"VWAP={completed_candle.vwap:.2f} "
+                        f"| Trades={completed_candle.num_trades} "
+                        f"| Vol={completed_candle.buy_size + completed_candle.sell_size:.4f}".encode(
+                            "utf-8"
                         )
-            self._last_candle_timestamp = current_open_time
+                    )
+                self._last_candle_timestamp = completed_candle.open_time_ms
 
     def _handle_depth(self, depth_data: OrderbookDelta) -> None:
         """Handle orderbook delta update."""

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import os
+from typing import Any, cast
 
 import pytest
 
@@ -124,3 +125,61 @@ def test_into_reuses_capacity_across_payload_sizes_and_empty_records(
             assert buffers[0] == b"z" * 64
             assert buffers[1] == b"x" + b"z" * 63
             assert buffers[2] == b"large" * 12 + b"z" * 4
+
+
+def test_consume_all_into_preserves_unconsumed_on_undersized_buffer(
+    tmp_path, ring_types
+):
+    """Undersized first buffer raises without consuming; undersized later buffer stops cleanly."""
+    producer_type, consumer_type, kwargs = ring_types
+    path = str(tmp_path / "all_into_undersized.bin")
+    with producer_type(path, 256, **kwargs) as producer:
+        with consumer_type(path) as consumer:
+            assert producer.insert_batch([b"hello", b"world!"])
+
+            # total == 0 and first buffer is too small -> raises ValueError, nothing lost
+            tiny = bytearray(b"xx")
+            with pytest.raises(ValueError, match="exceeds buffer size"):
+                consumer.consume_all_into([tiny, bytearray(16)])
+            assert tiny == b"xx"
+            assert consumer.unwrapped() == [b"hello", b"world!"]
+
+            # total > 0 and second buffer is too small -> returns 1, leaves second unconsumed
+            buf0 = bytearray(b"_" * 10)
+            buf1 = bytearray(b"___")
+            assert consumer.consume_all_into([buf0, buf1]) == 1
+            assert buf0[:5] == b"hello"
+            assert buf1 == b"___"
+            assert consumer.unwrapped() == [b"world!"]
+            assert consumer.consume() == b"world!"
+            assert consumer.is_empty()
+
+
+def test_ring_capacity_and_none_rejection_contract(tmp_path, ring_types):
+    """ring_capacity exposes actual shard capacity and None arguments raise TypeError."""
+    producer_type, consumer_type, kwargs = ring_types
+    path = str(tmp_path / "contract_cap.bin")
+    with producer_type(path, 200, **kwargs) as producer:
+        with consumer_type(path) as consumer:
+            assert producer.ring_capacity == consumer.ring_capacity == 256
+
+            any_prod = cast(Any, producer)
+            any_cons = cast(Any, consumer)
+            with pytest.raises(TypeError):
+                any_prod.insert(None)
+            with pytest.raises(TypeError):
+                any_prod.insert_batch(None)
+            with pytest.raises(TypeError):
+                any_prod.insert_batch([b"ok", None])
+            with pytest.raises(TypeError):
+                any_cons.contains(None)
+            with pytest.raises(TypeError):
+                _ = None in any_cons
+            with pytest.raises(TypeError):
+                any_cons.consume_into(None)
+            with pytest.raises(TypeError):
+                any_cons.consume_all_into(None)
+            assert producer.insert(b"ok")
+            with pytest.raises(TypeError):
+                any_cons.consume_all_into([None])
+            assert consumer.consume() == b"ok"

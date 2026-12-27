@@ -148,9 +148,9 @@ class _NackFeed:
             self.cancelled.set()
             raise
 
-    def send_data(self, message: bytes, only_fastest: bool = True):
+    def send_data(self, msg: bytes, only_fastest: bool = True) -> None:
         self.broadcast_modes.append(only_fastest)
-        request = json.loads(message)
+        request = json.loads(msg)
         if self.response is not None:
             self.queue.put_nowait(
                 json.dumps(
@@ -201,13 +201,14 @@ async def test_subscription_nack_fails_group_and_cancels_sibling_readers(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("ack_id", [True, 1.0])
 async def test_subscription_ack_requires_exact_integer_request_id(ack_id):
-    wrong_id, waiting = _NackFeed({"result": None}), _NackFeed(None)
+    class _WrongIdFeed(_NackFeed):
+        # bool and float compare equal to integer 1 in Python; neither can satisfy it.
+        def send_data(self, msg: bytes, only_fastest: bool = True) -> None:
+            self.queue.put_nowait(json.dumps({"result": None, "id": ack_id}).encode())
+
+    wrong_id, waiting = _WrongIdFeed({"result": None}), _NackFeed(None)
     processed: list[bytes] = []
 
-    # bool and float compare equal to integer 1 in Python; neither can satisfy it.
-    wrong_id.send_data = lambda message, only_fastest=True: wrong_id.queue.put_nowait(
-        json.dumps({"result": None, "id": ack_id}).encode()
-    )
     with pytest.raises(FeedIntegrityError, match="invalid Binance subscription ACK id"):
         await run_feeds(
             [
@@ -337,8 +338,8 @@ async def test_late_subscription_nack_fails_and_never_reaches_market_processor()
     received: list[int] = []
 
     class LateNackFeed(_NackFeed):
-        def send_data(self, message: bytes, only_fastest: bool = True):
-            request_id = json.loads(message)["id"]
+        def send_data(self, msg: bytes, only_fastest: bool = True) -> None:
+            request_id = json.loads(msg)["id"]
             self.queue.put_nowait(
                 json.dumps({"result": None, "id": request_id}).encode()
             )
@@ -370,8 +371,8 @@ async def test_late_subscription_nack_fails_and_never_reaches_market_processor()
 @pytest.mark.asyncio
 async def test_unexpected_pre_ack_burst_fails_without_silent_eviction():
     class BurstFeed(_NackFeed):
-        def send_data(self, message: bytes, only_fastest: bool = True):
-            request = json.loads(message)
+        def send_data(self, msg: bytes, only_fastest: bool = True) -> None:
+            request = json.loads(msg)
             for sequence in range(4097):
                 self.queue.put_nowait(json.dumps({"event": sequence}).encode())
             self.queue.put_nowait(

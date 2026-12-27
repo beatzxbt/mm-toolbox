@@ -2,7 +2,7 @@
 
 [![PyPI version](https://img.shields.io/pypi/v/mm-toolbox)](https://pypi.org/project/mm-toolbox/)
 [![Python versions](https://img.shields.io/pypi/pyversions/mm-toolbox)](https://pypi.org/project/mm-toolbox/)
-[![License](https://img.shields.io/pypi/l/mm-toolbox)](https://github.com/beatzxbt/mm-toolbox/blob/main/LICENSE)
+[![License](https://img.shields.io/pypi/l/mm-toolbox)](https://github.com/beatzxbt/mm-toolbox/blob/master/LICENSE)
 [![CI](https://img.shields.io/github/actions/workflow/status/beatzxbt/mm-toolbox/ci.yml?label=tests)](https://github.com/beatzxbt/mm-toolbox/actions/workflows/ci.yml)
 [![Downloads](https://img.shields.io/pypi/dm/mm-toolbox)](https://pypi.org/project/mm-toolbox/)
 [![Coverage](https://img.shields.io/codecov/c/github/beatzxbt/mm-toolbox)](https://codecov.io/gh/beatzxbt/mm-toolbox)
@@ -45,26 +45,17 @@ wheels target Linux x86_64 and aarch64, and macOS arm64.
 MM Toolbox is available on PyPI and can be installed using pip:
 
 ```bash
-pip install mm_toolbox
+pip install mm-toolbox
 ```
 
-To try the beta without replacing a stable install, use a separate virtual environment and install the pre-release:
+To upgrade to the latest release:
 ```bash
-python -m venv mm_toolbox_beta
-source mm_toolbox_beta/bin/activate
-pip install --pre mm-toolbox
+pip install --upgrade mm-toolbox
 ```
 
-To upgrade to the latest published pre-release:
+To install directly from source, clone the repository and install the dependencies:
 ```bash
-pip install --pre --upgrade mm-toolbox
-```
-
-Published beta versions are available with --pre; use the source installation below to build this branch.
-
-To install directly from the source, clone the repository and install the dependencies:
-```bash
-git clone --branch v1.0b9 https://github.com/beatzxbt/mm-toolbox.git
+git clone https://github.com/beatzxbt/mm-toolbox.git
 cd mm-toolbox
 # Install uv if you haven't already: curl -LsSf https://astral.sh/uv/install.sh | sh
 uv sync --all-groups
@@ -74,7 +65,7 @@ make build  # Compile Cython extensions
 ## v1.1 Roadmap Note
 
 Parser modules are being introduced in **v1.1**. They are intentionally not
-included in the current `v1.0b9` release branch.
+included in the `v1.0.0` release.
 
 ## Usage
 
@@ -120,7 +111,7 @@ that covers API details, architecture notes, and usage examples.
 
 **Candles** (`mm_toolbox.candles`): High-performance candle aggregation with time, tick, volume, price, and multi-trigger buckets. Maintains a live `latest_candle`, stores completed candles in a ring buffer, and supports async iteration for stream processing.
 
-**Misc** (`mm_toolbox.misc`): Utility helpers including `DataBoundsFilter` for bounds-based change detection. Parser modules are introduced in `v1.1` (not in this `v1.0b9` branch).
+**Misc** (`mm_toolbox.misc`): Utility helpers including `DataBoundsFilter` for bounds-based change detection. Parser modules are introduced in `v1.1` (not in `v1.0.0`).
 
 **Rate Limiter** (`mm_toolbox.rate_limiter`): Token-bucket rate limiting with optional burst policies and per-second sub-buckets, plus explicit state tracking via `RateLimitState`.
 
@@ -129,7 +120,7 @@ that covers API details, architecture notes, and usage examples.
 - `BytesRingBuffer`: Optimized for byte arrays
 - `BytesRingBufferFast`: Pre-allocated slots for predictable byte workloads
 - `GenericRingBuffer`: Flexible support for any Python type
-- `SharedMemoryRingBuffer`: SPSC shared-memory ring buffer (POSIX-only)
+- `ShmSpscProducer` / `ShmSpscConsumer` / `ShmMpscProducer` / `ShmMpscConsumer` (`mm_toolbox.ringbuffer.shm`): POSIX shared-memory SPSC and MPSC ring buffers
 
 All ring buffers share consistent insert/consume semantics and overwrite oldest
 entries on overflow for bounded memory usage.
@@ -154,7 +145,7 @@ entries on overflow for bounded memory usage.
 
 ### Breaking Changes
 
-These notes compare this branch (`v1.0b`) against `master`.
+These notes compare `v1.0.0` against pre-1.0 releases.
 
 - **Top-level imports removed**: `mm_toolbox` no longer re-exports classes/functions; import from submodules instead (e.g., `mm_toolbox.orderbook`, `mm_toolbox.time`, `mm_toolbox.logging.standard`).
 - **Numba stack removed**: `mm_toolbox.numba` and all Numba-based implementations are gone (old orderbook, ringbuffers, rounding, and array helpers).
@@ -168,10 +159,10 @@ These notes compare this branch (`v1.0b`) against `master`.
 
 ### Migration Guide
 
-Follow these steps when moving from `master` to `v1.0b`.
+Follow these steps when migrating from pre-1.0 releases to `v1.0.0`.
 
 1. **Install/build changes (source installs)**:
-   - Poetry/requirements-based installs from `master` are replaced by `uv` + Cython builds.
+   - Poetry/requirements-based installs from pre-1.0 are replaced by `uv` + Cython builds.
    ```bash
    uv sync --all-groups
    make build
@@ -179,10 +170,10 @@ Follow these steps when moving from `master` to `v1.0b`.
 
 2. **Update imports (top-level exports removed)**:
    ```python
-   # master
+   # pre-1.0
    from mm_toolbox import Orderbook, ExponentialMovingAverage, Round, time_s
 
-   # v1.0b
+   # v1.0.0
    from mm_toolbox.orderbook import Orderbook
    from mm_toolbox.moving_average import ExponentialMovingAverage
    from mm_toolbox.rounding import Rounder, RounderConfig
@@ -193,12 +184,12 @@ Follow these steps when moving from `master` to `v1.0b`.
    - Old API used NumPy arrays + sequence IDs; new API uses `OrderbookLevel` objects and does not track `seq_id`.
    - `refresh`/`update_bids`/`update_asks` -> `consume_snapshot`/`consume_deltas`; `update_bbo` -> `consume_bbo(ask, bid)`.
    ```python
-   # master
+   # pre-1.0
    ob = Orderbook(size=100)
    ob.refresh(asks_np, bids_np, new_seq_id=42)
    ob.update_bbo(bid_price, bid_size, ask_price, ask_size, new_seq_id=43)
 
-   # v1.0b
+   # v1.0.0
    from mm_toolbox.orderbook import Orderbook, OrderbookLevel
 
    ob = Orderbook(tick_size=0.01, lot_size=0.001, size=100)

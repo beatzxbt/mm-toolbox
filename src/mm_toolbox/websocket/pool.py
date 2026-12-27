@@ -2,19 +2,20 @@
 
 import asyncio
 import inspect
+import itertools
 import logging
 from collections.abc import Callable
 from heapq import nlargest
-from typing import Any, Self
 from inspect import get_annotations
+from typing import Any, Self
 
-import xxhash
 import numpy as np
+import xxhash
 from msgspec import Struct
 from msgspec.json import decode as json_decode
 
 from mm_toolbox.ringbuffer.numeric import NumericRingBuffer, _contains_u64, _insert_u64
-from mm_toolbox.time.time import time_s
+from mm_toolbox.time.time import time_monotonic_s
 from mm_toolbox.websocket.connection import (
     ConnectionState,
     WsConnection,
@@ -24,6 +25,48 @@ from mm_toolbox.websocket.connection import (
 
 UINT64_MASK = (1 << 64) - 1
 _logger = logging.getLogger(__name__)
+
+
+def _validate_on_message(on_message: Callable[[bytes], None]) -> None:
+    """Validate that on_message is a synchronous single-bytes-arg callable."""
+    if not callable(on_message):
+        raise ValueError(
+            "Invalid on_message callback; expected a synchronous callable taking a "
+            "single bytes argument"
+        )
+    if inspect.iscoroutinefunction(on_message) or inspect.iscoroutinefunction(
+        getattr(on_message, "__call__", None)
+    ):
+        raise ValueError(
+            "Invalid on_message callback; async coroutine functions are not supported"
+        )
+    sig = inspect.signature(on_message)
+    if len(sig.parameters) != 1:
+        raise ValueError(
+            f"Invalid on_message signature; expected a single bytes "
+            f"argument but got {sig}"
+        )
+    param = next(iter(sig.parameters.values()))
+    if param.kind not in (
+        inspect.Parameter.POSITIONAL_ONLY,
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+    ):
+        raise ValueError(
+            f"Invalid on_message signature; expected a single positional bytes "
+            f"argument but got {sig}"
+        )
+    try:
+        type_hints = get_annotations(on_message, eval_str=False)
+    except Exception:
+        type_hints = {}
+    param_type = type_hints.get(param.name, param.annotation)
+    if param_type == "bytes":
+        param_type = bytes
+    if param_type is not bytes:
+        raise ValueError(
+            f"Invalid on_message signature; expected a single bytes "
+            f"argument but got {sig}"
+        )
 
 
 class WsPoolConfig(Struct):
@@ -60,7 +103,13 @@ class WsPoolConfig(Struct):
 
 
 class WsPool:
-    """Manages a pool of fast WebSocket connections."""
+    """Manages a pool of fast WebSocket connections.
+
+    ``WsPool`` is async-iterator-driven: consume deduplicated payloads with
+    ``async for msg in pool:``. The ``on_message`` parameter is validated and
+    retained for API compatibility; ``WsPool`` does not run an automatic
+    callback dispatch loop.
+    """
 
     def __init__(
         self,
@@ -72,14 +121,16 @@ class WsPool:
 
         Args:
             config (WsConnectionConfig): Base connection configuration.
-            on_message (Callable[[bytes], None], optional): Single-argument
-                callback invoked for each unique received message.
+            on_message (Callable[[bytes], None], optional): Optional synchronous
+                single-argument ``bytes`` callback validated and retained for
+                API compatibility. ``WsPool`` delivers messages via async
+                iteration (``async for msg in pool:``).
             pool_config (WsPoolConfig, optional): Pool-specific settings.
                 Defaults to ``WsPoolConfig.default()``.
 
         Raises:
-            ValueError: If ``on_message`` does not accept exactly one ``bytes``
-                argument.
+            ValueError: If ``on_message`` is async or does not accept exactly
+                one positional ``bytes`` argument.
 
         """
         self._config: WsConnectionConfig = config
@@ -92,42 +143,34 @@ class WsPool:
             disable_async=True,
         )
 
-        # Verify the signature of the on_message, must be a single bytes arg
+        # Verify the signature of on_message: must be a sync single positional bytes arg
         if on_message is not None:
-            sig = inspect.signature(on_message)
-            if len(sig.parameters) != 1:
-                raise ValueError(
-                    f"Invalid on_message signature; expected a single bytes "
-                    f"argument but got {sig}"
-                )
-            param = next(iter(sig.parameters.values()))
-            try:
-                type_hints = get_annotations(on_message, eval_str=False)
-            except Exception:
-                type_hints = {}
-            param_type = type_hints.get(param.name, param.annotation)
-            if param_type == "bytes":
-                param_type = bytes
-            if param_type is not bytes:
-                raise ValueError(
-                    f"Invalid on_message signature; expected a single bytes "
-                    f"argument but got {sig}"
-                )
+            _validate_on_message(on_message)
 
         self._on_message: Callable[[bytes], None] = (
             on_message or self.__default_on_message
         )
 
         self._conns: dict[int, WsConnection] = {}
+        self._reserved_conn_ids: set[int] = set()
+        self._pool_conn_id_counter = itertools.count(1)
         self._fast_conn: WsConnection | None = None
         self._pool_state: ConnectionState = ConnectionState.DISCONNECTED
         self._should_stop = False  # Lightweight stop signal
         self._eviction_task: asyncio.Task[None] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._started = False
+        self._starting = False
         self._generation = 0
+        self._tasks: set[asyncio.Task[Any]] = set()
         self._opening_tasks: set[asyncio.Task[WsConnection]] = set()
         self._replacement_tasks: set[asyncio.Task[None]] = set()
+
+    def _track_task(self, task: asyncio.Task[Any]) -> asyncio.Task[Any]:
+        """Track an owned background task until it completes."""
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
 
     def __default_on_message(self, msg: bytes) -> None:
         """Default callback for processing WebSocket messages. For convenience
@@ -139,27 +182,34 @@ class WsPool:
 
     async def _timed_operations(self) -> None:
         """Restore missing sockets and periodically replace slow live sockets."""
-        next_eviction_time = time_s() + self._pool_config.evict_interval_s
+        next_eviction_time = time_monotonic_s() + self._pool_config.evict_interval_s
         while not self._should_stop:
             for conn_id, conn in list(self._conns.items()):
                 if not conn.is_connected():
                     self._conns.pop(conn_id, None)
             self._update_fast_connection()
-            if self._config.auto_reconnect:
-                if time_s() >= next_eviction_time:
+            if not self._config.auto_reconnect:
+                if not self._conns:
+                    self._ringbuffer.stop()
+                    return
+            else:
+                if time_monotonic_s() >= next_eviction_time:
                     connected = list(self._conns.values())
                     restart_count = (
                         self._pool_config.num_connections // 2
                         if self._pool_config.num_connections >= 4
                         else 1
                     )
+                    evict_count = min(restart_count, max(0, len(connected) - 1))
                     for conn in nlargest(
-                        restart_count, connected, key=lambda c: c.get_latency_ms()
+                        evict_count, connected, key=lambda c: c.get_latency_ms()
                     ):
                         self._conns.pop(conn.get_config().conn_id, None)
                         conn.close()
                     self._update_fast_connection()
-                    next_eviction_time = time_s() + self._pool_config.evict_interval_s
+                    next_eviction_time = (
+                        time_monotonic_s() + self._pool_config.evict_interval_s
+                    )
                 self._schedule_replacements(self._pool_config.num_connections)
             await asyncio.sleep(0.1)
 
@@ -200,6 +250,7 @@ class WsPool:
         )
         for _ in range(min(count, max(0, missing))):
             task = loop.create_task(self._replace_connection())
+            self._track_task(task)
             self._replacement_tasks.add(task)
             task.add_done_callback(self._replacement_tasks.discard)
 
@@ -278,7 +329,16 @@ class WsPool:
             receive_buffer_capacity=self._config.receive_buffer_capacity,
             receive_buffer_max_bytes=self._config.receive_buffer_max_bytes,
         )
-        conn = await WsConnection.new(ringbuffer=self._ringbuffer, config=config)
+        while (
+            config.conn_id in self._conns or config.conn_id in self._reserved_conn_ids
+        ):
+            config.conn_id = next(self._pool_conn_id_counter)
+        reserved_id = config.conn_id
+        self._reserved_conn_ids.add(reserved_id)
+        try:
+            conn = await WsConnection.new(ringbuffer=self._ringbuffer, config=config)
+        finally:
+            self._reserved_conn_ids.discard(reserved_id)
         if (
             self._should_stop
             or generation != self._generation
@@ -286,6 +346,10 @@ class WsPool:
         ):
             conn.close()
             raise RuntimeError("WebSocket pool closed or disconnected during open")
+        while (
+            config.conn_id in self._conns or config.conn_id in self._reserved_conn_ids
+        ):
+            config.conn_id = next(self._pool_conn_id_counter)
         self._conns[config.conn_id] = conn
         self._update_fast_connection()
         return conn
@@ -408,14 +472,15 @@ class WsPool:
         self._should_stop = True
         self._started = False
         self._generation += 1
-        for task in (*self._opening_tasks, *self._replacement_tasks):
-            task.cancel()
-        self._opening_tasks.clear()
-        self._replacement_tasks.clear()
+        try:
+            current = asyncio.current_task()
+        except RuntimeError:
+            current = None
+        for task in tuple(self._tasks):
+            if task is not current and not task.done():
+                task.cancel()
         self._pool_state = ConnectionState.DISCONNECTED
-        if self._eviction_task is not None:
-            self._eviction_task.cancel()
-            self._eviction_task = None
+        self._eviction_task = None
         self._loop = None
 
         # Close all connections first (fastest operation)
@@ -430,19 +495,24 @@ class WsPool:
 
     async def __aenter__(self) -> Self:
         """Open every requested socket; any failure rolls back the whole start."""
+        if self._starting:
+            raise RuntimeError("WebSocket pool is already starting")
         if self._started and not self._should_stop:
             return self
+        self._starting = True
         self._loop = asyncio.get_running_loop()
         self._should_stop = False
         self._ringbuffer.reopen()
         self._generation += 1
         self._pool_state = ConnectionState.CONNECTING
-        tasks = [
-            self._loop.create_task(self._open_new_conn())
-            for _ in range(self._pool_config.num_connections)
-        ]
-        self._opening_tasks.update(tasks)
+        tasks: list[asyncio.Task[WsConnection]] = []
         try:
+            for _ in range(self._pool_config.num_connections):
+                task = self._loop.create_task(self._open_new_conn())
+                self._track_task(task)
+                self._opening_tasks.add(task)
+                task.add_done_callback(self._opening_tasks.discard)
+                tasks.append(task)
             results = await asyncio.gather(*tasks)
             if (
                 self._should_stop
@@ -451,33 +521,53 @@ class WsPool:
             ):
                 raise RuntimeError("Failed to establish every WebSocket connection")
         except BaseException as exc:
+            closed_externally = self._should_stop
+            current = asyncio.current_task()
+            caller_cancelled = current is not None and current.cancelling() > 0
             for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            self.close()
+                if not task.done():
+                    task.cancel()
+            try:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            finally:
+                self.close()
+                for task in tasks:
+                    if task.done():
+                        self._tasks.discard(task)
+                        self._opening_tasks.discard(task)
             if isinstance(exc, asyncio.CancelledError):
+                if closed_externally and not caller_cancelled:
+                    raise RuntimeError("WebSocket pool closed during startup") from None
                 raise
             raise RuntimeError(
                 "Failed to establish every WebSocket connection"
             ) from exc
         finally:
-            self._opening_tasks.difference_update(tasks)
+            for task in tasks:
+                if task.done():
+                    self._tasks.discard(task)
+                    self._opening_tasks.discard(task)
+            self._starting = False
         self._started = True
         self._pool_state = ConnectionState.CONNECTED
         self._update_fast_connection()
-        self._eviction_task = asyncio.create_task(self._timed_operations())
+        self._eviction_task = self._track_task(
+            self._loop.create_task(self._timed_operations())
+        )
         return self
 
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         """Async context manager exit. Closes all connections in the pool."""
-        tasks = set(self._opening_tasks) | set(self._replacement_tasks)
-        if self._eviction_task is not None:
-            tasks.add(self._eviction_task)
         self.close()
         current = asyncio.current_task()
-        await asyncio.gather(
-            *(task for task in tasks if task is not current), return_exceptions=True
-        )
+        pending = [task for task in tuple(self._tasks) if task is not current]
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+            for task in pending:
+                if task.done():
+                    self._tasks.discard(task)
+                    self._opening_tasks.discard(task)
+                    self._replacement_tasks.discard(task)
 
     def __aiter__(self) -> Self:
         """Returns an async iterator over the pool's ringbuffer."""
@@ -500,7 +590,7 @@ if __name__ == "__main__":
         config = WsConnectionConfig.default(
             wss_url="wss://fstream.binance.com/ws/btcusdt@bookTicker"
         )
-        ws = await WsPool.new(config, on_message=lambda msg: print(json_decode(msg)))
+        ws = await WsPool.new(config)
         async with ws:
             msg_count = 0
             async for msg in ws:

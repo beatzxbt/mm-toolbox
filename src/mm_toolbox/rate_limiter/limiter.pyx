@@ -20,12 +20,17 @@ from __future__ import annotations
 from mm_toolbox.time.time cimport time_monotonic_ms
 
 from libc.stdlib cimport malloc, free
-from libc.stdint cimport int64_t as i64
+from libc.stdint cimport int64_t as i64, uint64_t as u64
 
 cdef i64 _I64_MAX = 9223372036854775807
 
 from .result import RateLimitState, ConsumeResult
-from .config import RateLimiterConfig, SubBucketStrategy
+from .config import (
+    RateLimitBurstConfig,
+    RateLimiterConfig,
+    RateLimitStateConfig,
+    SubBucketStrategy,
+)
 
 
 cdef class RateLimiter:
@@ -56,10 +61,28 @@ cdef class RateLimiter:
         cdef i64 r
         cdef i64 i
 
+        self._sub_allocations = NULL
+        self._sub_used = NULL
+
         if not isinstance(config, RateLimiterConfig):
             raise TypeError(
                 f"config must be RateLimiterConfig, got {type(config).__name__}"
             )
+        # Re-validate the config and its nested structs before allocating or
+        # dividing, in case fields were mutated after construction.
+        RateLimiterConfig.__post_init__(config)
+        if not isinstance(config.state_config, RateLimitStateConfig):
+            raise TypeError(
+                "state_config must be RateLimitStateConfig, "
+                f"got {type(config.state_config).__name__}"
+            )
+        if not isinstance(config.burst_config, RateLimitBurstConfig):
+            raise TypeError(
+                "burst_config must be RateLimitBurstConfig, "
+                f"got {type(config.burst_config).__name__}"
+            )
+        RateLimitStateConfig.__post_init__(config.state_config)
+        RateLimitBurstConfig.__post_init__(config.burst_config)
 
         self._config = config
         self._capacity = config.capacity
@@ -78,9 +101,6 @@ cdef class RateLimiter:
         self._used_tokens = 0
         self._window_start_ms = self._now_ms()
         self._burst_used = 0
-
-        self._sub_allocations = NULL
-        self._sub_used = NULL
 
         n = self._num_sub_buckets
         self._sub_allocations = <i64*>malloc(sizeof(i64) * n)
@@ -104,7 +124,7 @@ cdef class RateLimiter:
             free(self._sub_used)
             self._sub_used = NULL
 
-    cdef i64 _now_ms(self) noexcept:
+    cdef i64 _now_ms(self) except? -1:
         """Read the internal clock; native tests override it with controlled time."""
         return time_monotonic_ms()
 
@@ -115,7 +135,9 @@ cdef class RateLimiter:
             now: Current monotonic time in milliseconds.
         """
         cdef i64 i
-        if now - self._window_start_ms >= self._window_ms:
+        if now >= self._window_start_ms and (
+            <u64>now - <u64>self._window_start_ms >= <u64>self._window_ms
+        ):
             self._window_start_ms = now
             self._used_tokens = 0
             self._burst_used = 0
@@ -132,13 +154,13 @@ cdef class RateLimiter:
             Index of the currently active sub-bucket (0 if sub-buckets are
             disabled).
         """
-        cdef i64 elapsed
+        cdef u64 elapsed
         if not self._sub_enabled:
             return 0
-        elapsed = now - self._window_start_ms
-        if elapsed < 0:
-            elapsed = 0
-        return (elapsed // 1000) % self._num_sub_buckets
+        if now <= self._window_start_ms:
+            return 0
+        elapsed = <u64>now - <u64>self._window_start_ms
+        return <i64>((elapsed // 1000) % <u64>self._num_sub_buckets)
 
     cpdef void refill(self):
         """Force a refill cycle immediately."""
@@ -345,7 +367,7 @@ cdef class RateLimiter:
         return <double>self._used_tokens / <double>self._capacity
 
     @classmethod
-    def per_window(cls, int capacity, int window_s):
+    def per_window(cls, object capacity, object window_s):
         """Create a limiter with given capacity and window size (seconds).
 
         Args:
@@ -358,7 +380,7 @@ cdef class RateLimiter:
         return cls(RateLimiterConfig.default(capacity=capacity, window_s=window_s))
 
     @classmethod
-    def per_second(cls, int capacity):
+    def per_second(cls, object capacity):
         """Create a per-second limiter.
 
         Args:
@@ -370,7 +392,7 @@ cdef class RateLimiter:
         return cls(RateLimiterConfig.default(capacity=capacity, window_s=1))
 
     @classmethod
-    def per_minute(cls, int capacity):
+    def per_minute(cls, object capacity):
         """Create a per-minute limiter.
 
         Args:

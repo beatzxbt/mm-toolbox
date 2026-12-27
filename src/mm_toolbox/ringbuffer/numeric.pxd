@@ -34,11 +34,14 @@ cdef class NumericRingBuffer:
         u64 _latest_consume_time_ns
         cnp.ndarray _buffer
         object _dtype
+        char _dtype_kind
+        int _dtype_itemsize
+        bint _dtype_isnative
         object _buffer_not_empty_event
 
     # def __cinit__(self, int max_capacity, object dtype, bint disable_async=False)
     cpdef cnp.ndarray unwrapped(self)
-    cpdef bint contains(self, numeric_t item)
+    cpdef bint contains(self, object item)
     cpdef object consume(self)
     cpdef cnp.ndarray consume_all(self)
     # def consume_iterable(self)

@@ -6,8 +6,11 @@ thread that drains a shared-memory MPSC ring.
 """
 
 import contextlib
+import os
 import sys
 import threading
+from threading import Lock as _Lock, RLock as _RLock, current_thread as _current_thread
+import time
 
 from libc.string cimport memcpy
 from libc.stdint cimport (
@@ -27,6 +30,30 @@ from mm_toolbox.logging.advanced.pylog import PyLog, PyLogLevel, format_log
 from mm_toolbox.time.time cimport time_ns
 from mm_toolbox.time.time import time_monotonic_ns
 
+
+def _attach_existing_shm_producer(path, capacity_bytes, num_rings):
+    """Attach to an existing SHM ring, retrying briefly if its creator is still initializing it."""
+    cdef int attempt
+    for attempt in range(5):
+        try:
+            return ShmMpscProducer(
+                path=path,
+                capacity_bytes=capacity_bytes,
+                num_rings=num_rings,
+                create=False,
+            )
+        except RuntimeError as exc:
+            msg = str(exc)
+            transient = (
+                "too small" in msg
+                or "header mismatch" in msg
+                or "sub-header invalid" in msg
+            )
+            if not transient or attempt == 4:
+                raise
+            time.sleep(0.005)
+
+
 cdef class MasterLogger:
     """Central log aggregator that receives binary messages from workers.
 
@@ -42,10 +69,11 @@ cdef class MasterLogger:
         _timed_operations_thread (threading.Thread): Background drain/flush thread.
     """
     def __cinit__(
-        self, 
-        LoggerConfig config=None, 
+        self,
+        LoggerConfig config=None,
         log_handlers=None,
     ):
+        cdef int ring_count
         self._config = config
         if self._config is None:
             self._config = LoggerConfig()
@@ -61,25 +89,53 @@ cdef class MasterLogger:
             # where the final point is not a code environment (eg Discord, Telegram, etc).
             handler.add_primary_config(self._config)
 
-        # Create the SHM ring. The master owns it and will clean it up on shutdown.
-        self._shm_producer = ShmMpscProducer(
-            path=self._config.path,
-            capacity_bytes=self._config.shm_capacity_bytes,
-            num_rings=_producer_ring_count(self._config),
-            create=True,
-            unlink_on_close=True,
-        )
+        ring_count = _producer_ring_count(self._config)
+        self._unlink_shm_on_close = False
+
+        # Create the SHM ring, or cleanly attach if an early worker created it first.
+        # In both cases, the master owns cleanup and unlinks the SHM path on shutdown.
+        try:
+            self._shm_producer = ShmMpscProducer(
+                path=self._config.path,
+                capacity_bytes=self._config.shm_capacity_bytes,
+                num_rings=ring_count,
+                create=True,
+                unlink_on_close=True,
+            )
+        except FileExistsError:
+            self._shm_producer = _attach_existing_shm_producer(
+                self._config.path,
+                self._config.shm_capacity_bytes,
+                ring_count,
+            )
+            self._unlink_shm_on_close = True
+
         self._transport = None
         self._last_reported_drops = 0
         self._shutdown_deadline = (time_monotonic_ns() / 1e9) + 2.0
+        self._handlers_lock = _RLock()
+        self._handlers_closed = False
+        self._shutdown_lock = _Lock()
+        self._shutdown_started = False
 
         self._stop_event = threading.Event()
 
-        self._timed_operations_thread = threading.Thread(
-            target=self._timed_operations,
-            daemon=True
-        )
-        self._timed_operations_thread.start()
+        try:
+            self._timed_operations_thread = threading.Thread(
+                target=self._timed_operations,
+                daemon=True
+            )
+            self._timed_operations_thread.start()
+        except Exception:
+            if self._shm_producer is not None:
+                with contextlib.suppress(Exception):
+                    self._shm_producer.close()
+                self._shm_producer = None
+            if self._unlink_shm_on_close:
+                with contextlib.suppress(OSError):
+                    os.unlink(self._config.path)
+                self._unlink_shm_on_close = False
+            raise
 
     cpdef list _decode_worker_message(self, bytes serialized_message):
         """Decode a batched binary message from a worker into PyLog objects.
@@ -91,8 +147,11 @@ cdef class MasterLogger:
             list[PyLog]: Decoded log records.
 
         Raises:
+            TypeError: If ``serialized_message`` is None.
             ValueError: If the message is malformed or truncated.
         """
+        if serialized_message is None:
+            raise TypeError("serialized_message must be bytes, not None")
         cdef:
             BinaryReader reader = BinaryReader(serialized_message)
             const unsigned char[:] buffer_view = serialized_message
@@ -101,7 +160,7 @@ cdef class MasterLogger:
             u64 batch_ts = reader.read_u64()  # Ignore if not needed
             u32 data_len = reader.read_u32()
             u32 data_start = reader._pos
-            u32 data_end = data_start + data_len
+            u32 data_end
 
             u32 cursor
             u32 worker_name_len
@@ -124,16 +183,14 @@ cdef class MasterLogger:
         if msg_type != 0:
             raise ValueError(f"Unknown worker message type: {msg_type}")
 
-        # Integer overflow check
+        # Integer overflow check before adding data_start + data_len
         if data_start > reader._len or data_len > reader._len - data_start:
             raise ValueError("Message data_len exceeds available buffer")
 
-        if data_end > reader._len:
-            raise ValueError("Buffer underrun reading bytes")
-
+        data_end = data_start + data_len
         cursor = data_start
 
-        if cursor + 4 > data_end:
+        if data_end - cursor < 4:
             raise ValueError("Buffer underrun reading worker name length")
         memcpy(&worker_name_len, &buffer_view[cursor], sizeof(u32))
         cursor += 4
@@ -145,28 +202,28 @@ cdef class MasterLogger:
         worker_name = bytes(serialized_view[worker_name_start:worker_name_end])
         cursor = worker_name_end
 
-        if cursor + 4 > data_end:
+        if data_end - cursor < 4:
             raise ValueError("Buffer underrun reading log count")
         memcpy(&num_logs, &buffer_view[cursor], sizeof(u32))
         cursor += 4
 
         # Validate num_logs against remaining bytes
-        cdef u32 max_possible_logs = (data_end - cursor) / 13
+        cdef u32 max_possible_logs = (data_end - cursor) // 13
         if num_logs > max_possible_logs:
             raise ValueError("num_logs impossibly large for payload")
 
         for i in range(num_logs):
-            if cursor + 8 > data_end:
+            if data_end - cursor < 8:
                 raise ValueError("Buffer underrun reading log timestamp")
             memcpy(&timestamp_ns, &buffer_view[cursor], sizeof(u64))
             cursor += 8
 
-            if cursor + 1 > data_end:
+            if data_end - cursor < 1:
                 raise ValueError("Buffer underrun reading log level")
             level_int = <u8>buffer_view[cursor]
             cursor += 1
 
-            if cursor + 4 > data_end:
+            if data_end - cursor < 4:
                 raise ValueError("Buffer underrun reading message length")
             memcpy(&message_len, &buffer_view[cursor], sizeof(u32))
             cursor += 4
@@ -230,7 +287,13 @@ cdef class MasterLogger:
     cpdef void _timed_operations(self):
         """Drain worker frames until shutdown, then perform one final drain."""
         try:
-            self._transport = ShmMpscConsumer(path=self._config.path)
+            try:
+                self._transport = ShmMpscConsumer(path=self._config.path)
+            except Exception as exc:
+                sys.stderr.write(f"[MasterLogger] error attaching consumer: {exc}\n")
+                sys.stderr.flush()
+                return
+
             while not self._stop_event.is_set():
                 try:
                     self._dispatch_messages(self._transport.consume_all())
@@ -238,9 +301,16 @@ cdef class MasterLogger:
                     sys.stderr.write(f"[MasterLogger] error consuming messages: {exc}\n")
                 self._report_transport_drops()
                 self._stop_event.wait(0.001)
-            self._dispatch_messages(self._transport.consume_all())
-            self._report_transport_drops()
+
+            try:
+                self._dispatch_messages(self._transport.consume_all())
+                self._report_transport_drops()
+            except Exception as exc:
+                sys.stderr.write(f"[MasterLogger] error during final drain: {exc}\n")
+                sys.stderr.flush()
         finally:
+            self._stop_event.set()
+
             if self._transport is not None:
                 with contextlib.suppress(Exception):
                     self._transport.close()
@@ -253,12 +323,26 @@ cdef class MasterLogger:
                     self._shm_producer.close()
                 self._shm_producer = None
 
-            for handler in self._log_handlers:
-                remaining = max(0.0, self._shutdown_deadline - (time_monotonic_ns() / 1e9))
-                try:
-                    handler.close(timeout_s=remaining)
-                except Exception as e:
-                    sys.stderr.write(f"[MasterLogger] handler close failed: {e}\n")
+            if self._unlink_shm_on_close:
+                with contextlib.suppress(OSError):
+                    os.unlink(self._config.path)
+                self._unlink_shm_on_close = False
+
+            with self._shutdown_lock:
+                if not self._shutdown_started:
+                    self._shutdown_deadline = max(
+                        self._shutdown_deadline,
+                        (time_monotonic_ns() / 1e9) + 2.0,
+                    )
+
+            with self._handlers_lock:
+                self._handlers_closed = True
+                for handler in self._log_handlers:
+                    remaining = max(0.0, self._shutdown_deadline - (time_monotonic_ns() / 1e9))
+                    try:
+                        handler.close(timeout_s=remaining)
+                    except Exception as e:
+                        sys.stderr.write(f"[MasterLogger] handler close failed: {e}\n")
 
     cdef void _report_transport_drops(self):
         """Report new cumulative SHM overwrites once, independent of log level."""
@@ -283,6 +367,8 @@ cdef class MasterLogger:
             level (CLogLevel): Severity level.
             msg_bytes (bytes): UTF-8 encoded message payload.
         """
+        if msg_bytes is None:
+            raise TypeError("msg_bytes must be bytes, not None")
         cdef object py_level
         if level == CLogLevel.TRACE:
             py_level = PyLogLevel.TRACE
@@ -303,7 +389,10 @@ cdef class MasterLogger:
             level=py_level,
             message=msg_bytes,
         )]
-        self._push_logs(log)
+        with self._handlers_lock:
+            if self._stop_event.is_set() or self._handlers_closed:
+                return
+            self._push_logs(log)
 
     cpdef void trace(self, bytes msg_bytes=b""):
         """Send a trace-level log message directly to handlers.
@@ -311,6 +400,8 @@ cdef class MasterLogger:
         Args:
             msg_bytes (bytes): UTF-8 encoded message payload.
         """
+        if msg_bytes is None:
+            raise TypeError("msg_bytes must be bytes, not None")
         if (
             not self._stop_event.is_set()
             and self._config.base_level <= CLogLevel.TRACE
@@ -323,6 +414,8 @@ cdef class MasterLogger:
         Args:
             msg_bytes (bytes): UTF-8 encoded message payload.
         """
+        if msg_bytes is None:
+            raise TypeError("msg_bytes must be bytes, not None")
         if (
             not self._stop_event.is_set()
             and self._config.base_level <= CLogLevel.DEBUG
@@ -335,6 +428,8 @@ cdef class MasterLogger:
         Args:
             msg_bytes (bytes): UTF-8 encoded message payload.
         """
+        if msg_bytes is None:
+            raise TypeError("msg_bytes must be bytes, not None")
         if (
             not self._stop_event.is_set()
             and self._config.base_level <= CLogLevel.INFO
@@ -347,6 +442,8 @@ cdef class MasterLogger:
         Args:
             msg_bytes (bytes): UTF-8 encoded message payload.
         """
+        if msg_bytes is None:
+            raise TypeError("msg_bytes must be bytes, not None")
         if (
             not self._stop_event.is_set()
             and self._config.base_level <= CLogLevel.WARNING
@@ -359,6 +456,8 @@ cdef class MasterLogger:
         Args:
             msg_bytes (bytes): UTF-8 encoded message payload.
         """
+        if msg_bytes is None:
+            raise TypeError("msg_bytes must be bytes, not None")
         if (
             not self._stop_event.is_set()
             and self._config.base_level <= CLogLevel.ERROR
@@ -375,24 +474,31 @@ cdef class MasterLogger:
         Warning:
             After calling `shutdown()`, this logger cannot be used again.
         """
-        if self._stop_event.is_set():
-            return
-        
-        # Prevents any more logs from being added to the batch
-        self._shutdown_deadline = (time_monotonic_ns() / 1e9) + max(0.0, timeout_s)
-        self._stop_event.set()
+        cdef bint is_initiator = False
+        cdef double caller_deadline
+        cdef double remaining
+
+        with self._shutdown_lock:
+            if not self._shutdown_started:
+                self._shutdown_started = True
+                is_initiator = True
+                self._shutdown_deadline = (time_monotonic_ns() / 1e9) + max(0.0, timeout_s)
+                self._stop_event.set()
+            caller_deadline = self._shutdown_deadline
 
         # One monotonic deadline covers drain-thread exit and its cooperative
-        # cleanup of the consumer, creator mapping, and handlers.
-        self._timed_operations_thread.join(
-            timeout=max(0.0, self._shutdown_deadline - (time_monotonic_ns() / 1e9))
-        )
-        if self._timed_operations_thread.is_alive():
-            sys.stderr.write(
-                "[MasterLogger] shutdown deadline exceeded; SHM mappings remain "
-                "open until the drain thread exits\n"
-            )
-            sys.stderr.flush()
+        # cleanup of the consumer, creator mapping, and handlers. Concurrent
+        # callers wait for the same teardown rather than returning early.
+        if self._timed_operations_thread is not _current_thread():
+            if self._timed_operations_thread.is_alive():
+                remaining = max(0.0, caller_deadline - (time_monotonic_ns() / 1e9))
+                self._timed_operations_thread.join(timeout=remaining)
+            if is_initiator and self._timed_operations_thread.is_alive():
+                sys.stderr.write(
+                    "[MasterLogger] shutdown deadline exceeded; SHM mappings remain "
+                    "open until the drain thread exits\n"
+                )
+                sys.stderr.flush()
     
     cpdef bint is_running(self):
         """Check if the master logger is running."""

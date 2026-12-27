@@ -94,22 +94,28 @@ Use `advanced/` when:
 
 Both implementations provide matching read-side helpers:
 - `get_asks()`, `get_bids()`
-- `iter_asks()`, `iter_bids()`
 - `get_bbo()`, `get_bbo_spread()`, `get_mid_price()`, `get_wmid_price()`
 - `get_volume_weighted_mid_price(size, is_base_currency=True)`
 - `get_price_impact(size, is_buy, is_base_currency=True)`
 - `get_size_for_price_impact_bps(impact_bps, is_buy, is_base_currency=True)`
 - `does_bbo_price_change(bid_price, ask_price)`
-- `is_bbo_crossed(bid_price, ask_price)`
+
+Cross detection uses a slightly different method name per implementation:
+- Standard: `does_bbo_cross(bid_price, ask_price)`
+- Advanced: `is_bbo_crossed(bid_price, ask_price)`
 
 Ingestion order (both implementations):
 - `consume_snapshot(asks, bids)`
 - `consume_deltas(asks, bids)`
 - `consume_bbo(ask, bid)`
 
+Standard-only helpers:
+- `iter_asks()`, `iter_bids()`
+- `reset()`, `is_initialized()`, `is_populated()`
+
 Advanced-only helpers:
 - `get_bids_numpy()`, `get_asks_numpy()`
-- `consume_snapshot_numpy`, `consume_deltas_numpy`
+- `consume_snapshot_numpy`, `consume_deltas_numpy`, `consume_bbo_values`
 - `clear()`
 - Raw level constructors: `OrderbookLevel`, `OrderbookLevels.from_list`,
   `OrderbookLevels.from_numpy`

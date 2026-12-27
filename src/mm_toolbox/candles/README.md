@@ -6,7 +6,7 @@ exposes a live, in-progress `latest_candle`.
 
 ## Core concepts
 
-- `Trade`: time_ms, side, price, size (a `msgspec.Struct`)
+- `Trade`: time_ms, is_buy, price, size (a `msgspec.Struct`)
 - `Candle`: OHLC, buy/sell size + volume, VWAP (`vwap`), trade count, trade list (a `msgspec.Struct`)
 - `BaseCandles`: shared ring buffer, initialization, async notification
 
@@ -40,7 +40,7 @@ completed candles into a ring buffer.
 ┌──────────────┐
 │ Trade Stream │
 └──────┬───────┘
-       │ Trade(time_ms, side, price, size)
+       │ Trade(time_ms, is_buy, price, size)
        ▼
 ┌──────────────────────┐
 │ Candle Aggregator    │

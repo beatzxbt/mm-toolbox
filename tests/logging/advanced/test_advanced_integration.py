@@ -104,7 +104,7 @@ def worker_process(
     """Worker target that logs *num_logs* messages at *level* via a ``WorkerLogger``."""
     config = LoggerConfig(path=path, base_level=base_level)
     logger = WorkerLogger(config=config, name=name)
-    for i in range(num_logs):
+    try:
         log_func = {
             PyLogLevel.TRACE: logger.trace,
             PyLogLevel.DEBUG: logger.debug,
@@ -112,29 +112,42 @@ def worker_process(
             PyLogLevel.WARNING: logger.warning,
             PyLogLevel.ERROR: logger.error,
         }[level]
-        log_func(msg_bytes=f"Log {i} from {name}".encode("utf-8"))
-    logger.shutdown()
+        for i in range(num_logs):
+            log_func(msg_bytes=f"Log {i} from {name}".encode("utf-8"))
+    finally:
+        logger.shutdown()
 
 
 def worker_large_msg(path, name, msg_size):
     """Worker target that sends a single *msg_size*-byte payload."""
     config = LoggerConfig(path=path, max_batch_bytes=2 * 1024 * 1024)
     logger = WorkerLogger(config=config, name=name)
-    large_msg = b"x" * msg_size
-    logger.info(msg_bytes=large_msg)
-    logger.shutdown()
+    try:
+        large_msg = b"x" * msg_size
+        logger.info(msg_bytes=large_msg)
+    finally:
+        logger.shutdown()
 
 
 def worker_mixed_levels(path, name):
     """Worker target that emits one message at every severity level."""
     config = LoggerConfig(path=path, base_level=PyLogLevel.TRACE)
     logger = WorkerLogger(config=config, name=name)
-    logger.trace(msg_bytes=b"Trace msg")
-    logger.debug(msg_bytes=b"Debug msg")
-    logger.info(msg_bytes=b"Info msg")
-    logger.warning(msg_bytes=b"Warning msg")
-    logger.error(msg_bytes=b"Error msg")
-    logger.shutdown()
+    try:
+        logger.trace(msg_bytes=b"Trace msg")
+        logger.debug(msg_bytes=b"Debug msg")
+        logger.info(msg_bytes=b"Info msg")
+        logger.warning(msg_bytes=b"Warning msg")
+        logger.error(msg_bytes=b"Error msg")
+    finally:
+        logger.shutdown()
+
+
+def _cleanup_processes(processes: list[multiprocessing.Process]) -> None:
+    for p in processes:
+        if p.is_alive():
+            p.terminate()
+            p.join(timeout=2.0)
 
 
 class TestIntegration:
@@ -152,22 +165,24 @@ class TestIntegration:
         config = LoggerConfig(path=path)
         file_handler = FileLogHandler(str(log_file), create=True)
         master = MasterLogger(config=config, log_handlers=[file_handler])
-        file_handler.add_primary_config(config)
+        processes: list[multiprocessing.Process] = []
+        try:
+            for i in range(num_workers):
+                p = multiprocessing.Process(
+                    target=worker_process,
+                    args=(path, f"Worker_{i}", num_logs_per_worker),
+                )
+                p.start()
+                processes.append(p)
 
-        processes = []
-        for i in range(num_workers):
-            p = multiprocessing.Process(
-                target=worker_process,
-                args=(path, f"Worker_{i}", num_logs_per_worker),
-            )
-            p.start()
-            processes.append(p)
+            for p in processes:
+                p.join(timeout=8.0)
+                assert p.exitcode == 0
 
-        for p in processes:
-            p.join()
-
-        lines = _wait_for_file_lines(log_file, num_workers * num_logs_per_worker)
-        master.shutdown()
+            lines = _wait_for_file_lines(log_file, num_workers * num_logs_per_worker)
+        finally:
+            _cleanup_processes(processes)
+            master.shutdown()
 
         assert len(lines) == num_workers * num_logs_per_worker
 
@@ -189,29 +204,31 @@ class TestIntegration:
         config = LoggerConfig(path=path, flush_interval_s=0.1)
         file_handler = FileLogHandler(str(log_file), create=True)
         master = MasterLogger(config=config, log_handlers=[file_handler])
-        file_handler.add_primary_config(config)
 
         num_workers = 10
         num_logs_per_worker = 1000
+        processes: list[multiprocessing.Process] = []
+        try:
+            for i in range(num_workers):
+                p = multiprocessing.Process(
+                    target=worker_process,
+                    args=(path, f"Worker_{i}", num_logs_per_worker),
+                )
+                p.start()
+                processes.append(p)
 
-        processes = []
-        for i in range(num_workers):
-            p = multiprocessing.Process(
-                target=worker_process,
-                args=(path, f"Worker_{i}", num_logs_per_worker),
+            for p in processes:
+                p.join(timeout=8.0)
+                assert p.exitcode == 0
+
+            lines = _wait_for_file_lines(
+                log_file,
+                num_workers * num_logs_per_worker,
+                timeout_s=8.0,
             )
-            p.start()
-            processes.append(p)
-
-        for p in processes:
-            p.join()
-
-        lines = _wait_for_file_lines(
-            log_file,
-            num_workers * num_logs_per_worker,
-            timeout_s=8.0,
-        )
-        master.shutdown()
+        finally:
+            _cleanup_processes(processes)
+            master.shutdown()
 
         assert len(lines) == num_workers * num_logs_per_worker
 
@@ -236,17 +253,18 @@ class TestIntegration:
         )
         file_handler = FileLogHandler(str(log_file), create=True)
         master = MasterLogger(config=config, log_handlers=[file_handler])
-        file_handler.add_primary_config(config)
-
         p = multiprocessing.Process(
             target=worker_process,
             args=(path, "Worker", 5, level, PyLogLevel.TRACE),
         )
-        p.start()
-        p.join()
-
-        lines = _wait_for_file_lines(log_file, 5)
-        master.shutdown()
+        try:
+            p.start()
+            p.join(timeout=8.0)
+            assert p.exitcode == 0
+            lines = _wait_for_file_lines(log_file, 5)
+        finally:
+            _cleanup_processes([p])
+            master.shutdown()
 
         assert len(lines) == 5
         for line in lines:
@@ -258,17 +276,19 @@ class TestIntegration:
         config = LoggerConfig(path=path, max_batch_bytes=2 * 1024 * 1024)
         mock_handler = MockHandler()
         master = MasterLogger(config=config, log_handlers=[mock_handler])
-        mock_handler.add_primary_config(config)
 
         msg_size = 1024 * 1024
         p = multiprocessing.Process(
             target=worker_large_msg, args=(path, "Worker", msg_size)
         )
-        p.start()
-        p.join()
-
-        received = _drain_logs(mock_handler.received_logs, 1)
-        master.shutdown()
+        try:
+            p.start()
+            p.join(timeout=8.0)
+            assert p.exitcode == 0
+            received = _drain_logs(mock_handler.received_logs, 1)
+        finally:
+            _cleanup_processes([p])
+            master.shutdown()
 
         assert len(received) == 1
         assert len(received[0][3]) == msg_size
@@ -279,19 +299,17 @@ class TestIntegration:
         config = LoggerConfig(path=path, base_level=PyLogLevel.TRACE)
         mock_handler = MockHandler()
         master = MasterLogger(config=config, log_handlers=[mock_handler])
-        mock_handler.add_primary_config(config)
-
         p = multiprocessing.Process(target=worker_mixed_levels, args=(path, "Worker"))
-        p.start()
-        p.join()
+        try:
+            p.start()
+            p.join(timeout=8.0)
+            assert p.exitcode == 0
+            received = _drain_logs(mock_handler.received_logs, 5)
+        finally:
+            _cleanup_processes([p])
+            master.shutdown()
 
-        received = _drain_logs(mock_handler.received_logs, 5)
-        master.shutdown()
-
-        received_levels = set()
-        for _, _, level, _ in received:
-            received_levels.add(level)
-
+        received_levels = {level for _, _, level, _ in received}
         assert len(received_levels) == 5
 
     def test_with_file_handler(self, tmp_path, ipc_path):
@@ -301,14 +319,15 @@ class TestIntegration:
         config = LoggerConfig(path=path, str_format="%(levelname)s: %(message)s")
         file_handler = FileLogHandler(str(log_file), create=True)
         master = MasterLogger(config=config, log_handlers=[file_handler])
-        file_handler.add_primary_config(config)
-
         p = multiprocessing.Process(target=worker_process, args=(path, "Worker", 3))
-        p.start()
-        p.join()
-
-        lines = _wait_for_file_lines(log_file, 3)
-        master.shutdown()
+        try:
+            p.start()
+            p.join(timeout=8.0)
+            assert p.exitcode == 0
+            lines = _wait_for_file_lines(log_file, 3)
+        finally:
+            _cleanup_processes([p])
+            master.shutdown()
 
         assert len(lines) == 3
         for i, line in enumerate(lines):
@@ -321,16 +340,18 @@ class TestIntegration:
         config = LoggerConfig(path=path, flush_interval_s=0.01)
         file_handler = FileLogHandler(str(log_file), create=True)
         master = MasterLogger(config=config, log_handlers=[file_handler])
-        file_handler.add_primary_config(config)
 
         num_logs = 1000
         p = multiprocessing.Process(
             target=worker_process, args=(path, "Worker", num_logs)
         )
-        p.start()
-        p.join()
-
-        lines = _wait_for_file_lines(log_file, num_logs, timeout_s=8.0)
-        master.shutdown()
+        try:
+            p.start()
+            p.join(timeout=8.0)
+            assert p.exitcode == 0
+            lines = _wait_for_file_lines(log_file, num_logs, timeout_s=8.0)
+        finally:
+            _cleanup_processes([p])
+            master.shutdown()
 
         assert len(lines) == num_logs

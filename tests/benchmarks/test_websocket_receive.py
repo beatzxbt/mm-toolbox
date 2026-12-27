@@ -146,8 +146,8 @@ async def test_inbound_scenario_closes_source_when_client_exit_raises(monkeypatc
         return source
 
     class ExitFailingSingle(benchmark.WsSingle):
-        async def __aexit__(self, exc_type, exc_value, traceback):
-            await super().__aexit__(exc_type, exc_value, traceback)
+        async def __aexit__(self, exc_type, exc_val, exc_tb) -> None:
+            await super().__aexit__(exc_type, exc_val, exc_tb)
             raise RuntimeError("injected client exit failure")
 
     monkeypatch.setattr(
@@ -202,7 +202,7 @@ class _FakeProcess:
         self.killed = False
         self.closed = False
 
-    def join(self, timeout):
+    def join(self, timeout: float | None = None) -> None:
         self.join_timeouts.append(timeout)
 
     def is_alive(self):

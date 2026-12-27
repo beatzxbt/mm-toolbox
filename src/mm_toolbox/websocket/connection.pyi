@@ -1,4 +1,5 @@
-from collections.abc import AsyncIterator
+import asyncio
+from collections.abc import AsyncGenerator
 from enum import IntEnum
 from typing import Any, Self
 
@@ -6,6 +7,11 @@ import msgspec
 from picows.picows import WSFrame, WSListener, WSTransport
 
 from mm_toolbox.ringbuffer.bytes import BytesRingBuffer
+
+DEFAULT_MAX_FRAME_SIZE: int
+DEFAULT_LATENCY_PING_INTERVAL_MS: int
+DEFAULT_RECEIVE_BUFFER_CAPACITY: int
+DEFAULT_RECEIVE_BUFFER_MAX_BYTES: int
 
 class _ReceiveBuffer(BytesRingBuffer):
     def __init__(self, max_capacity: int) -> None: ...
@@ -26,10 +32,10 @@ class WsConnectionConfig(msgspec.Struct):
     wss_url: str
     on_connect: list[bytes]
     auto_reconnect: bool
-    max_frame_size: int
-    latency_ping_interval_ms: int
-    receive_buffer_capacity: int
-    receive_buffer_max_bytes: int
+    max_frame_size: int = ...
+    latency_ping_interval_ms: int = ...
+    receive_buffer_capacity: int = ...
+    receive_buffer_max_bytes: int = ...
     @classmethod
     def default(
         cls,
@@ -46,9 +52,12 @@ class WsConnectionConfig(msgspec.Struct):
 class WsConnection(WSListener):
     """Abstract Websocket connection class, wrapping PicoWs."""
 
+    _latency_task: asyncio.Task[None] | None
+
     def __init__(self, ringbuffer: BytesRingBuffer, config: WsConnectionConfig) -> None:
         """Initializes a new Websocket connection."""
         ...
+    async def _latency_loop(self) -> None: ...
     def get_seq_id(self) -> int: ...
     def get_dropped_messages(self) -> int: ...
     def get_latency_ms(self) -> float: ...
@@ -95,6 +104,6 @@ class WsConnection(WSListener):
     @classmethod
     def new_with_reconnect(
         cls, ringbuffer: BytesRingBuffer, config: WsConnectionConfig
-    ) -> AsyncIterator[Self]:
+    ) -> AsyncGenerator[Self, None]:
         """Yield live sockets with bounded retry backoff; close on generator exit."""
         ...

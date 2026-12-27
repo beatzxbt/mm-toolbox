@@ -5,6 +5,9 @@ default ratio calculation, normalization, length, ordering, custom parameters,
 edge cases, and numerical properties.
 """
 
+import math
+from typing import Any, cast
+
 import numpy as np
 import pytest
 
@@ -136,17 +139,41 @@ class TestGeometricWeightsCustomParameters:
 class TestGeometricWeightsEdgeCases:
     """Layer 1: Test edge cases and error handling."""
 
-    def test_invalid_num_values(self):
-        """Given invalid num values, When geometric_weights called, Then raises ValueError."""
-        # num <= 1 should raise ValueError
-        with pytest.raises(ValueError):
-            geometric_weights(1)
+    @pytest.mark.parametrize(
+        "bad_num",
+        [1, 0, -1, True, False, 2.0, 2.5, float("nan"), float("inf"), "5"],
+    )
+    def test_invalid_num_values(self, bad_num: object):
+        """Given non-integer, bool, NaN, or <= 1 num values, Raises ValueError."""
+        with pytest.raises(ValueError, match="Invalid number of weights"):
+            geometric_weights(cast(Any, bad_num))
 
-        with pytest.raises(ValueError):
-            geometric_weights(0)
+    @pytest.mark.parametrize(
+        "bad_r",
+        [-1.0, -0.5, float("nan"), float("inf"), -float("inf"), True, False, "0.5"],
+    )
+    def test_invalid_ratio_values(self, bad_r: object):
+        """Negative, non-finite, bool, and non-numeric ratios raise ValueError."""
+        with pytest.raises(ValueError, match="r must be finite"):
+            geometric_weights(5, r=cast(Any, bad_r))
 
-        with pytest.raises(ValueError):
-            geometric_weights(-1)
+    def test_ratio_greater_than_one_stability(self):
+        """r > 1 normalizes stably without inf/inf NaN even for large num."""
+        result = geometric_weights(1025, r=2.0, normalized=True)
+        assert result.shape == (1025,)
+        assert np.all(np.isfinite(result))
+        assert result.sum() == pytest.approx(1.0, abs=1e-12)
+        assert result[-1] == pytest.approx(0.5, rel=1e-12)
+        assert result[-2] == pytest.approx(0.25, rel=1e-12)
+        assert result[-1] > result[-2] > result[-3]
+
+        # Small unnormalized r > 1 succeeds; overflowing unnormalized r > 1 raises OverflowError.
+        raw_small = geometric_weights(5, r=2.0, normalized=False)
+        np.testing.assert_array_equal(
+            raw_small, np.array([1.0, 2.0, 4.0, 8.0, 16.0], dtype=np.float64)
+        )
+        with pytest.raises(OverflowError):
+            geometric_weights(1025, r=2.0, normalized=False)
 
     def test_minimum_valid_num(self):
         """Given minimum valid num, When geometric_weights called, Then returns 2-element array."""
@@ -170,11 +197,18 @@ class TestGeometricWeightsEdgeCases:
 
     def test_ratio_boundary_values(self):
         """Given boundary ratio values, When geometric_weights called, Then handles correctly."""
-        # Ratio = 0 should give all weight to first element
-        result_zero = geometric_weights(5, r=0.0)
-        assert pytest.approx(result_zero.sum(), abs=1e-12) == 1.0
-        assert result_zero[0] == pytest.approx(1.0, abs=1e-12)
-        assert np.all(result_zero[1:] == pytest.approx(0.0, abs=1e-12))
+        # Ratio = 0 (and -0.0) should give all weight to first element cleanly
+        for zero_r in (0.0, -0.0):
+            result_zero = geometric_weights(5, r=zero_r)
+            assert pytest.approx(result_zero.sum(), abs=1e-12) == 1.0
+            assert result_zero[0] == pytest.approx(1.0, abs=1e-12)
+            assert np.all(result_zero[1:] == 0.0)
+            assert all(math.copysign(1.0, v) == 1.0 for v in result_zero)
+
+            raw_zero = geometric_weights(5, r=zero_r, normalized=False)
+            np.testing.assert_array_equal(
+                raw_zero, np.array([1.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
+            )
 
         # Ratio = 1 should give uniform weights
         result_one = geometric_weights(5, r=1.0)

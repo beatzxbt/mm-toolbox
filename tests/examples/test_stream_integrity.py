@@ -44,8 +44,8 @@ class FakeFeed:
     def __aiter__(self):
         return self
 
-    def send_data(self, message, only_fastest=True):
-        request = json.loads(message)
+    def send_data(self, msg: bytes, only_fastest: bool = True) -> None:
+        request = json.loads(msg)
         self.queue.put_nowait(
             json.dumps({"result": None, "id": request["id"]}).encode()
         )
@@ -64,7 +64,7 @@ async def test_first_startup_overwrite_prevents_any_market_update():
     feed = FakeFeed()
     feed.dropped = 1
     feed.queue.put_nowait(b"latest")
-    received = []
+    received: list[bytes] = []
     with pytest.raises(FeedIntegrityError, match="overwrote 1"):
         await run_feeds([(feed, "trades", received.append)])
     assert received == []
@@ -74,9 +74,9 @@ async def test_first_startup_overwrite_prevents_any_market_update():
 @pytest.mark.parametrize("failure", ["overwrite", "disconnect", "decode"])
 async def test_running_feed_failure_cancels_sibling_readers(failure):
     first, second = FakeFeed(), FakeFeed()
-    received = []
+    received: list[bytes] = []
 
-    def process(message):
+    def process(message: bytes) -> None:
         if failure == "decode":
             raise ValueError("injected decode failure")
         received.append(message)
@@ -158,19 +158,106 @@ def test_worker_decode_errors_escape_to_process_owner(owner, method):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("demo", ["candles", "moving_averages"])
+async def test_standalone_demos_reject_startup_loss_before_update(monkeypatch, demo):
+    class Pool(FakeFeed):
+        def __init__(self):
+            super().__init__()
+            self.connected = 2
+            self.dropped = 1
+            self.closed = False
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            self.closed = True
+
+    pool = Pool()
+
+    async def open_pool(**kwargs):
+        return pool
+
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(loop, "add_signal_handler", lambda *args: None)
+    monkeypatch.setattr(loop, "remove_signal_handler", lambda *args: None)
+    if demo == "candles":
+        monkeypatch.setattr(candle_types_demo, "WsPool", SimpleNamespace(new=open_pool))
+        with pytest.raises(FeedIntegrityError, match="overwrote 1"):
+            await asyncio.wait_for(candle_types_demo._run(), 1)
+    else:
+        monkeypatch.setattr(
+            moving_averages_demo, "WsPool", SimpleNamespace(new=open_pool)
+        )
+        with pytest.raises(FeedIntegrityError, match="overwrote 1"):
+            await asyncio.wait_for(moving_averages_demo.main(), 1)
+    assert pool.closed
+
+
 @pytest.mark.parametrize(
-    "module,consumer",
-    [(candle_types_demo, "_consume_trades"), (moving_averages_demo, "_consume_bbo")],
+    ("bid", "ask"),
+    [("0", "100.0"), ("-1.0", "100.0"), ("NaN", "100.0"), ("100.0", "Infinity")],
 )
-async def test_standalone_demos_reject_startup_loss_before_update(module, consumer):
-    feed = FakeFeed()
-    feed.connected = 2
-    feed.dropped = 1
-    with pytest.raises(FeedIntegrityError):
-        if module is candle_types_demo:
-            await getattr(module, consumer)(feed, None, asyncio.Event())
-        else:
-            await getattr(module, consumer)(None, feed, asyncio.Event())
+def test_moving_averages_filters_nonfinite_and_nonpositive_bbo(bid, ask):
+    suite = moving_averages_demo.MovingAverageSuite(window=2)
+    payload = json.dumps({"b": bid, "a": ask}).encode()
+    moving_averages_demo._process_bbo_message(payload, suite)
+    assert suite._buffer == []
+    assert suite.best_bid == 0.0
+    assert suite.best_ask == 0.0
+
+
+def test_binance_stream_logs_first_completed_candle_without_off_by_one():
+    from mm_toolbox.candles import TimeCandles
+
+    logged: list[bytes] = []
+    processor = binance_stream.BinanceDataProcessor.__new__(
+        binance_stream.BinanceDataProcessor
+    )
+    processor.time_candles = TimeCandles(secs_per_bucket=1.0, num_candles=10)
+    processor.logger = SimpleNamespace(info=logged.append)
+    processor._last_candle_timestamp = -1.0
+    processor._trade_count = 0
+
+    processor._handle_trade(
+        binance_stream.TradeUpdate(
+            event_time=1000,
+            symbol="BTCUSDT",
+            price=100.0,
+            quantity=1.5,
+            trade_time=1000,
+            is_buyer_maker=False,
+        )
+    )
+    assert logged == []
+
+    # Crossing into the next 1s bucket closes candle #1 and should log it immediately.
+    processor._handle_trade(
+        binance_stream.TradeUpdate(
+            event_time=2000,
+            symbol="BTCUSDT",
+            price=105.0,
+            quantity=2.0,
+            trade_time=2000,
+            is_buyer_maker=True,
+        )
+    )
+    assert len(logged) == 1
+    assert b"1s Candle: O=100.00 H=100.00 L=100.00 C=100.00" in logged[0]
+
+    # Crossing into bucket #3 closes candle #2 and should log candle #2 (not #1).
+    processor._handle_trade(
+        binance_stream.TradeUpdate(
+            event_time=3000,
+            symbol="BTCUSDT",
+            price=110.0,
+            quantity=1.0,
+            trade_time=3000,
+            is_buyer_maker=False,
+        )
+    )
+    assert len(logged) == 2
+    assert b"1s Candle: O=105.00 H=105.00 L=105.00 C=105.00" in logged[1]
 
 
 @pytest.mark.asyncio

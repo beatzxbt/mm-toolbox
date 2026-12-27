@@ -1,12 +1,10 @@
 """Send operations tests for WsPool.
 
 Layer-2 tests validating pool-level send routing: fastest-only vs
-multicast, and safe failure when the pool is not connected.
+multicast, dead-fastest reselection, and safe failure when the pool is not connected.
 """
 
 from __future__ import annotations
-
-import asyncio
 
 import pytest
 
@@ -22,22 +20,8 @@ def noop_message_handler(msg: bytes) -> None:
 async def wait_for_pool_connections(
     pool: WsPool, expected: int, timeout_s: float = 2.0
 ) -> None:
-    """Wait for the pool to reach the expected connection count.
-
-    Args:
-        pool: Pool instance to monitor.
-        expected: Expected connection count.
-        timeout_s: Timeout in seconds.
-
-    Raises:
-        AssertionError: If the expected count is not reached.
-    """
-    start = asyncio.get_running_loop().time()
-    while (asyncio.get_running_loop().time() - start) < timeout_s:
-        if pool.get_connection_count() == expected:
-            return
-        await asyncio.sleep(0.05)
-    raise AssertionError("Timed out waiting for pool connections")
+    """Wait for the pool to reach the expected connection count."""
+    await _until(lambda: pool.get_connection_count() == expected, timeout=timeout_s)
 
 
 @pytest.mark.asyncio
@@ -49,10 +33,7 @@ class TestWsPoolSendOperations:
         basic_server,
         connection_config_factory,
     ) -> None:
-        """Given a pool with 3 connections, When only_fastest=True, Then exactly one server-side receive is recorded.
-
-                Fastest-only routing minimises outbound bandwidth for idempotent
-        messages like heartbeats or subscriptions."""
+        """Given a pool with 3 connections, When only_fastest=True, Then exactly one server-side receive is recorded."""
         async with basic_server:
             config = connection_config_factory(basic_server)
             pool_config = WsPoolConfig(num_connections=3, evict_interval_s=60)
@@ -65,7 +46,7 @@ class TestWsPoolSendOperations:
                 assert pool._fast_conn is not None
                 before = len(basic_server.get_received_messages())
                 pool.send_data(b"fastest-only", only_fastest=True)
-                await asyncio.sleep(0.2)
+                await _until(lambda: len(basic_server.get_received_messages()) > before)
                 after = len(basic_server.get_received_messages())
                 assert after - before == 1
 
@@ -74,10 +55,7 @@ class TestWsPoolSendOperations:
         basic_server,
         connection_config_factory,
     ) -> None:
-        """Given a pool with 3 connections, When only_fastest=False, Then the server receives one copy per connection.
-
-                Multicast is used for state-changing messages that must reach all
-        endpoints (e.g., subscription updates)."""
+        """Given a pool with 3 connections, When only_fastest=False, Then the server receives one copy per connection."""
         async with basic_server:
             config = connection_config_factory(basic_server)
             pool_config = WsPoolConfig(num_connections=3, evict_interval_s=60)
@@ -89,7 +67,12 @@ class TestWsPoolSendOperations:
                 await wait_for_pool_connections(pool, pool_config.num_connections)
                 before = len(basic_server.get_received_messages())
                 pool.send_data(b"broadcast", only_fastest=False)
-                await asyncio.sleep(0.3)
+                await _until(
+                    lambda: (
+                        len(basic_server.get_received_messages()) - before
+                        >= pool_config.num_connections
+                    )
+                )
                 after = len(basic_server.get_received_messages())
                 assert after - before == pool_config.num_connections
 
@@ -98,10 +81,7 @@ class TestWsPoolSendOperations:
         basic_server,
         connection_config_factory,
     ) -> None:
-        """Given a pool that has not been entered, When send_data is called, Then RuntimeError is raised.
-
-                This prevents accidental no-ops when the caller forgets to start
-        the pool before sending."""
+        """Given a pool that has not been entered, When send_data is called, Then RuntimeError is raised."""
         async with basic_server:
             config = connection_config_factory(basic_server)
             pool_config = WsPoolConfig(num_connections=2, evict_interval_s=60)
@@ -120,6 +100,7 @@ async def test_pool_reselects_dead_fastest(basic_server, connection_config_facto
         )
         async with pool:
             dead = pool._fast_conn
+            assert dead is not None
             dead.close()
             pool.send_data(b"exactly-once", only_fastest=True)
             await _until(

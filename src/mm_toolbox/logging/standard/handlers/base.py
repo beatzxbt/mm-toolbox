@@ -1,6 +1,7 @@
 """Base class for standard logging handlers."""
 
 import asyncio
+import contextlib
 import queue
 import sys
 import threading
@@ -119,8 +120,12 @@ class BaseLogHandler(ABC):
             thread = self._delivery_thread
             loop = self._delivery_loop_ref
             shutdown_event = self._delivery_shutdown_event
-            deadline = self._delivery_shutdown_deadline or now
-        if loop is not None and shutdown_event is not None and loop.is_running():
+            deadline = (
+                self._delivery_shutdown_deadline
+                if self._delivery_shutdown_deadline is not None
+                else now
+            )
+        if loop is not None and shutdown_event is not None and not loop.is_closed():
             try:
                 loop.call_soon_threadsafe(shutdown_event.set)
             except RuntimeError:
@@ -184,8 +189,10 @@ class BaseLogHandler(ABC):
     ) -> None:
         """Run queued requests and stop within the one close deadline."""
         while True:
-            if self._delivery_stop.is_set() and (time_monotonic_ns() / 1e9) >= (
-                self._delivery_shutdown_deadline or 0.0
+            if (
+                self._delivery_stop.is_set()
+                and self._delivery_shutdown_deadline is not None
+                and (time_monotonic_ns() / 1e9) >= self._delivery_shutdown_deadline
             ):
                 break
             try:
@@ -193,9 +200,12 @@ class BaseLogHandler(ABC):
             except queue.Empty:
                 if self._delivery_stop.is_set():
                     break
-                await asyncio.sleep(0.01)
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(shutdown_event.wait(), timeout=0.01)
                 continue
 
+            if self._delivery_stop.is_set():
+                shutdown_event.set()
             delivery_task = asyncio.ensure_future(deliver(item))
             shutdown_waiter = asyncio.create_task(shutdown_event.wait())
             try:
@@ -206,15 +216,23 @@ class BaseLogHandler(ABC):
                 if delivery_task in done:
                     await delivery_task
                 else:
-                    deadline = self._delivery_shutdown_deadline or (
-                        time_monotonic_ns() / 1e9
+                    deadline = (
+                        self._delivery_shutdown_deadline
+                        if self._delivery_shutdown_deadline is not None
+                        else (time_monotonic_ns() / 1e9)
                     )
                     remaining = max(0.0, deadline - (time_monotonic_ns() / 1e9))
-                    if remaining:
+                    if remaining > 0:
                         await asyncio.wait_for(delivery_task, timeout=remaining)
                     else:
                         delivery_task.cancel()
                         await asyncio.gather(delivery_task, return_exceptions=True)
+                        self._handle_exception(
+                            TimeoutError(
+                                "remote delivery exceeded handler close deadline"
+                            ),
+                            "close",
+                        )
             except asyncio.TimeoutError:
                 delivery_task.cancel()
                 await asyncio.gather(delivery_task, return_exceptions=True)

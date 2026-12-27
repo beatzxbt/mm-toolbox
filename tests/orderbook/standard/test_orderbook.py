@@ -16,6 +16,7 @@ from mm_toolbox.orderbook.standard import (
     size_from_lots as _size_from_lots,
     size_to_lots as _size_to_lots,
 )
+from mm_toolbox.orderbook.standard.level import _floor_scaled_units
 
 
 class TestUtilityFunctions:
@@ -53,6 +54,32 @@ class TestUtilityFunctions:
         assert _size_from_lots(500, 0.001) == 0.5
         assert abs(_size_from_lots(1, 0.0001) - 0.0001) < 1e-10
 
+    def test_non_integer_reciprocal_price_and_size_reconstruction(self):
+        """H2: Non-integer reciprocals multiply directly without division drift."""
+        assert _size_from_lots(1, 0.9) == 0.9
+        assert _size_from_lots(2, 0.9) == 1.8
+        assert _price_from_ticks(1, 0.45) == 0.45
+        assert _price_from_ticks(2, 0.45) == 0.9
+        assert _price_from_ticks(1, 0.3) == 0.3
+        assert _price_from_ticks(1, 0.03) == 0.03
+        assert _price_from_ticks(1, 0.6) == 0.6
+        assert _price_from_ticks(1, 0.7) == 0.7
+        # Integer reciprocals preserve exact decimal division.
+        assert _price_from_ticks(3, 0.1) == 0.3
+        assert _price_from_ticks(3, 0.01) == 0.03
+
+    def test_floor_scaled_units_validation(self):
+        """M4: _floor_scaled_units rejects negative, zero-scale, NaN, and Inf inputs."""
+        for bad_raw in (-1.0, float("nan"), float("inf"), float("-inf")):
+            with pytest.raises(ValueError, match="Invalid value"):
+                _floor_scaled_units(bad_raw, 100.0)
+        for bad_scale in (0.0, -1.0, float("nan"), float("inf"), float("-inf")):
+            with pytest.raises(ValueError, match="Invalid scale"):
+                _floor_scaled_units(1.0, bad_scale)
+        # Double-negative must never silently become positive.
+        with pytest.raises(ValueError):
+            _floor_scaled_units(-1.0, -1.0)
+
 
 class TestOrderbookLevel:
     """Layer 1: Test OrderbookLevel functionality in isolation."""
@@ -77,6 +104,12 @@ class TestOrderbookLevel:
         with pytest.raises(ValueError, match="Invalid norders"):
             OrderbookLevel(price=100.0, size=1.0, norders=-1)
 
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with pytest.raises(ValueError, match="Invalid price"):
+                OrderbookLevel(price=bad, size=1.0, norders=1)
+            with pytest.raises(ValueError, match="Invalid size"):
+                OrderbookLevel(price=100.0, size=bad, norders=1)
+
     def test_value_property(self):
         """Given price and size, When value computed, Then equals price * size."""
         level = OrderbookLevel(price=100.0, size=1.5, norders=2)
@@ -99,6 +132,12 @@ class TestOrderbookLevel:
 
         with pytest.raises(ValueError, match="Invalid inv_lot_size"):
             level.add_precision_info(inv_tick_size=100.0, inv_lot_size=-1000.0)
+
+        for bad in (0.0, float("nan"), float("inf"), float("-inf")):
+            with pytest.raises(ValueError, match="Invalid inv_tick_size"):
+                level.add_precision_info(inv_tick_size=bad, inv_lot_size=1000.0)
+            with pytest.raises(ValueError, match="Invalid inv_lot_size"):
+                level.add_precision_info(inv_tick_size=100.0, inv_lot_size=bad)
 
     def test_from_values_class_method(self):
         """Given price/size/tick/lot, When from_values called, Then level with precision created."""
@@ -155,6 +194,21 @@ class TestOrderbookInitialization:
 
         with pytest.raises(ValueError, match="Invalid size"):
             Orderbook(tick_size=0.01, lot_size=0.001, size=0)
+
+        for tiny in (1e-309, 1e-320, 5e-324):
+            with pytest.raises(ValueError, match="Invalid tick_size"):
+                Orderbook(tick_size=tiny, lot_size=0.001)
+            with pytest.raises(ValueError, match="Invalid lot_size"):
+                Orderbook(tick_size=0.01, lot_size=tiny)
+
+    def test_initialization_with_one_sided_initial_data_raises(self):
+        """L2: Providing only initial_bids or only initial_asks is not silently ignored."""
+        bids = [OrderbookLevel.from_values(100.0, 1.0, 1, 0.01, 0.001)]
+        asks = [OrderbookLevel.from_values(100.01, 1.0, 1, 0.01, 0.001)]
+        with pytest.raises(ValueError, match="Invalid asks with snapshot"):
+            Orderbook(tick_size=0.01, lot_size=0.001, size=1, initial_bids=bids)
+        with pytest.raises(ValueError, match="Invalid bids with snapshot"):
+            Orderbook(tick_size=0.01, lot_size=0.001, size=1, initial_asks=asks)
 
     def test_initialization_with_initial_data(self):
         """Given initial bids/asks, When creating Orderbook, Then pre-populated."""
@@ -492,6 +546,38 @@ class TestOrderbookIntegrationAndEdgeCases:
         assert len(ob._sorted_bid_ticks) == 0
         assert len(ob._sorted_ask_ticks) == 0
         assert not ob._is_populated
+
+    def test_consume_deltas_before_initialization_does_not_mutate_or_leak(self):
+        """H5: Deltas before init (or after reset) never mutate dicts/lists or leak into BBO."""
+        ob = Orderbook(tick_size=0.01, lot_size=0.001, size=1)
+        ob.consume_deltas(
+            asks=[OrderbookLevel(100.05, 5.0, 2)],
+            bids=[OrderbookLevel(99.95, 4.0, 3)],
+        )
+        assert not ob.is_initialized()
+        assert not ob.is_populated()
+        assert ob._asks == {}
+        assert ob._bids == {}
+        assert ob._sorted_ask_ticks == []
+        assert ob._sorted_bid_ticks == []
+
+        ob.consume_bbo(
+            ask=OrderbookLevel(100.01, 1.0, 1),
+            bid=OrderbookLevel(100.00, 1.0, 1),
+        )
+        assert [a.ticks for a in ob.get_asks()] == [10001]
+        assert [b.ticks for b in ob.get_bids()] == [10000]
+
+        ob.reset()
+        ob.consume_deltas(
+            asks=[OrderbookLevel(100.10, 9.0, 1)],
+            bids=[OrderbookLevel(99.90, 9.0, 1)],
+        )
+        assert not ob.is_initialized()
+        assert ob._asks == {}
+        assert ob._bids == {}
+        assert ob._sorted_ask_ticks == []
+        assert ob._sorted_bid_ticks == []
 
 
 class TestPrecisionAndIntegerArithmetic:

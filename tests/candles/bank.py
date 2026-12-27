@@ -10,6 +10,8 @@ from dataclasses import dataclass
 import math
 from typing import TypeVar
 
+import msgspec
+
 from mm_toolbox.candles.base import BaseCandles, Candle, Trade
 
 
@@ -78,6 +80,10 @@ def assert_candle(
     store_trades: bool = True,
 ) -> None:
     """Check all candle summaries against independent expected membership."""
+    assert type(candle.open_time_ms) is int
+    assert type(candle.close_time_ms) is int
+    assert msgspec.json.decode(msgspec.json.encode(candle), type=Candle) == candle
+
     if not expected:
         assert candle == Candle.empty()
         return

@@ -90,11 +90,56 @@ static MunitResult test_exact_impact_limits(const MunitParameter params[] MUNIT_
 }
 /** @test The noexcept C conversion sentinel prevents out-of-range integer casts. */
 static MunitResult test_scaled_conversion_invalid_sentinel(const MunitParameter params[] MUNIT_UNUSED, void* data MUNIT_UNUSED) {
-    const double invalid[] = {-1.0, NAN, INFINITY, 18446744073709551616.0};
+    const double invalid[] = {-1.0, NAN, INFINITY, -INFINITY, 18446744073709551616.0};
     for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
         munit_assert_uint64(price_to_tick(invalid[i], 1.0), ==, 0);
         munit_assert_uint64(size_to_lot(invalid[i], 1.0), ==, 0);
     }
+    const double bad_scales[] = {0.0, -1.0, NAN, INFINITY, -INFINITY};
+    for (size_t i = 0; i < sizeof(bad_scales) / sizeof(bad_scales[0]); ++i) {
+        munit_assert_uint64(price_to_tick(10.0, bad_scales[i]), ==, 0);
+        munit_assert_uint64(size_to_lot(10.0, bad_scales[i]), ==, 0);
+        munit_assert_uint64(orderbook_floor_grid(10.0, bad_scales[i]), ==, 0);
+    }
+    return MUNIT_OK;
+}
+
+/** @test Non-integer-reciprocal tick/lot sizes multiply cleanly without division drift. */
+static MunitResult test_tick_lot_non_integer_reciprocals(const MunitParameter params[] MUNIT_UNUSED, void* data MUNIT_UNUSED) {
+    munit_assert_double(lot_to_size(1, 0.9), ==, 0.9);
+    munit_assert_double(lot_to_size(2, 0.9), ==, 1.8);
+    munit_assert_double(lot_to_size(3, 0.9), ==, 2.7);
+    munit_assert_double(tick_to_price(1, 0.45), ==, 0.45);
+    munit_assert_double(tick_to_price(2, 0.45), ==, 0.9);
+    munit_assert_double(tick_to_price(1, 0.3), ==, 0.3);
+    munit_assert_double(tick_to_price(1, 0.03), ==, 0.03);
+    munit_assert_double(tick_to_price(1, 0.6), ==, 0.6);
+    munit_assert_double(tick_to_price(1, 0.7), ==, 0.7);
+    /* Exact integer reciprocals still use division for exact decimal values. */
+    munit_assert_double(tick_to_price(3, 0.1), ==, 0.3);
+    munit_assert_double(tick_to_price(7, 0.1), ==, 0.7);
+    munit_assert_double(tick_to_price(3, 0.01), ==, 0.03);
+    munit_assert_double(tick_to_price(3, 0.2), ==, 0.6);
+    munit_assert_double(tick_to_price(3, 0.05), ==, 0.15);
+    munit_assert_double(tick_to_price(3, 1e-15), ==, 3e-15);
+    return MUNIT_OK;
+}
+
+/** @test Delta compaction retains final zero entries so deletions propagate. */
+static MunitResult test_compact_entries_delta_keeps_zero(const MunitParameter params[] MUNIT_UNUSED, void* data MUNIT_UNUSED) {
+    OrderbookEntry entries[] = {
+        {.ticks = 100, .lots = 5, .norders = 5, ._pad = 0},
+        {.ticks = 100, .lots = 0, .norders = 0, ._pad = 0},
+        {.ticks = 101, .lots = 0, .norders = 0, ._pad = 0},
+        {.ticks = 101, .lots = 7, .norders = 3, ._pad = 0},
+    };
+    uint64_t count = compact_entries(4, entries, false);
+    munit_assert_uint64(count, ==, 2);
+    munit_assert_uint64(entries[0].ticks, ==, 100);
+    munit_assert_uint64(entries[0].lots, ==, 0);
+    munit_assert_uint64(entries[1].ticks, ==, 101);
+    munit_assert_uint64(entries[1].lots, ==, 7);
+    munit_assert_uint64(entries[1].norders, ==, 3);
     return MUNIT_OK;
 }
 
@@ -254,12 +299,14 @@ static MunitTest helper_tests[] = {
     { "/weighted_mid/large_denominator", test_weighted_mid_large_denominator, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/weighted_mid/zero_sizes", test_weighted_mid_zero_sizes, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/compact_entries/snapshot_last_wins", test_compact_entries_snapshot, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
+    { "/compact_entries/delta_keeps_zero", test_compact_entries_delta_keeps_zero, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/price_to_tick/basic", test_price_to_tick_basic, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/price_to_tick/zero", test_price_to_tick_zero, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/price_to_tick/rounding", test_price_to_tick_rounding, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/conversion/scaled_boundaries", test_scaled_conversion_boundaries, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/impact/exact_limits", test_exact_impact_limits, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/conversion/invalid_sentinel", test_scaled_conversion_invalid_sentinel, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
+    { "/conversion/non_integer_reciprocals", test_tick_lot_non_integer_reciprocals, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/tick_to_price/basic", test_tick_to_price_basic, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/tick_to_price/zero", test_tick_to_price_zero, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/tick_conversion/roundtrip", test_tick_conversion_roundtrip, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },

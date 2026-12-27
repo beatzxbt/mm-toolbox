@@ -6,11 +6,14 @@ resilience (one failing handler must not block others), buffer management
 string expansion.
 """
 
+import gc
+from pathlib import Path
+import weakref
+
 import pytest
-import time
 
 from mm_toolbox.logging.standard.config import LoggerConfig, LogLevel
-from mm_toolbox.logging.standard.handlers import BaseLogHandler
+from mm_toolbox.logging.standard.handlers import BaseLogHandler, FileLogHandler
 from mm_toolbox.logging.standard.logger import Logger
 
 
@@ -272,7 +275,7 @@ class TestLoggerBufferManagement:
     """Layer 2 — Buffer-flush strategy tests."""
 
     def test_buffer_flushes_on_size_threshold(self) -> None:
-        """Given a threshold of 2, the second message triggers an immediate flush."""
+        """Given a threshold of 2, the second message triggers an immediate flush before shutdown."""
         handler = RecordingHandler()
         config = LoggerConfig(
             do_stdout=False,
@@ -280,14 +283,18 @@ class TestLoggerBufferManagement:
             flush_size_threshold=2,
         )
         logger = Logger(config=config, handlers=[handler])
-        logger.info("m0")
-        logger.info("m1")  # Triggers flush
-        logger.shutdown()
+        try:
+            logger.info("m0")
+            assert handler.invocations == []
+            logger.info("m1")  # Triggers flush BEFORE shutdown
+            assert len(handler.invocations) == 1
+            assert len(handler.invocations[0]) == 2
+            assert any("m0" in entry for entry in handler.invocations[0])
+            assert any("m1" in entry for entry in handler.invocations[0])
+        finally:
+            logger.shutdown()
 
         assert len(handler.invocations) == 1
-        assert len(handler.invocations[0]) == 2
-        assert any("m0" in entry for entry in handler.invocations[0])
-        assert any("m1" in entry for entry in handler.invocations[0])
 
     def test_multiple_handlers_receive_same_payload(self) -> None:
         """Given two handlers, both receive the identical formatted payload."""
@@ -318,16 +325,21 @@ class TestLoggerBufferManagement:
             flush_size_threshold=100,
         )
         logger = Logger(config=config, handlers=[handler])
-        logger.info("before flush")
-        assert handler.invocations == []
-        logger.flush()
-        logger.shutdown()
+        try:
+            logger.info("before flush")
+            assert handler.invocations == []
+            logger.flush()
+            assert len(handler.invocations) == 1
+            assert any("before flush" in entry for entry in handler.invocations[0])
+        finally:
+            logger.shutdown()
 
-        assert len(handler.invocations) == 1
-        assert any("before flush" in entry for entry in handler.invocations[0])
-
-    def test_flush_on_interval(self) -> None:
-        """Given ``flush_on_interval=True`` and a 0.05-second interval, messages flush after the interval elapses."""
+    def test_flush_on_interval(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Given ``flush_on_interval=True``, a subsequent log after the interval triggers flush before shutdown."""
+        clock = [1_000_000_000]
+        monkeypatch.setattr(
+            "mm_toolbox.logging.standard.logger.time_monotonic_ns", lambda: clock[0]
+        )
         handler = RecordingHandler()
         config = LoggerConfig(
             do_stdout=False,
@@ -336,17 +348,30 @@ class TestLoggerBufferManagement:
             flush_interval_s=0.05,
         )
         logger = Logger(config=config, handlers=[handler])
-        logger.info("interval message")
-        time.sleep(0.1)
-        logger.info("trigger flush")
-        logger.shutdown()
+        try:
+            logger.info("interval message")
+            assert handler.invocations == []
+            clock[0] += 49_000_000
+            logger.info("still buffered")
+            assert handler.invocations == []
+            clock[0] += 1_000_000
+            logger.info("trigger flush")
+            assert len(handler.invocations) == 1
+            flushed = "\n".join(handler.invocations[0])
+            assert "interval message" in flushed
+            assert "still buffered" in flushed
+            assert "trigger flush" in flushed
+        finally:
+            logger.shutdown()
 
-        assert handler.invocations
-        all_msgs = "\n".join(entry for call in handler.invocations for entry in call)
-        assert "interval message" in all_msgs
-
-    def test_interval_check_is_opportunistic_and_flush_is_explicit(self) -> None:
+    def test_interval_check_is_opportunistic_and_flush_is_explicit(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """An elapsed interval alone does not start a timer or flush a quiet logger."""
+        clock = [1_000_000_000]
+        monkeypatch.setattr(
+            "mm_toolbox.logging.standard.logger.time_monotonic_ns", lambda: clock[0]
+        )
         handler = RecordingHandler()
         config = LoggerConfig(
             do_stdout=False,
@@ -355,13 +380,15 @@ class TestLoggerBufferManagement:
             flush_interval_s=0.02,
         )
         logger = Logger(config=config, handlers=[handler])
-        logger.info("quiet interval message")
-        time.sleep(0.05)
-        assert handler.invocations == []
-        logger.flush()
-        logger.shutdown()
-        assert len(handler.invocations) == 1
-        assert "quiet interval message" in handler.invocations[0][0]
+        try:
+            logger.info("quiet interval message")
+            clock[0] += 50_000_000
+            assert handler.invocations == []
+            logger.flush()
+            assert len(handler.invocations) == 1
+            assert "quiet interval message" in handler.invocations[0][0]
+        finally:
+            logger.shutdown()
 
     def test_flush_on_size_disabled(self) -> None:
         """Given both size and interval flushing disabled, messages remain buffered until ``flush()`` is called."""
@@ -397,14 +424,20 @@ class TestLoggerProperties:
     def test_get_name_returns_name(self) -> None:
         """Given a name, ``get_name()`` returns it exactly."""
         logger = Logger(name="my-logger")
-        assert logger.get_name() == "my-logger"
+        try:
+            assert logger.get_name() == "my-logger"
+        finally:
+            logger.shutdown()
 
     def test_get_config_returns_config(self) -> None:
         """Given a config object, ``get_config()`` returns the identical reference."""
         config = LoggerConfig(base_level=LogLevel.DEBUG)
         logger = Logger(config=config)
-        assert logger.get_config() is config
-        assert logger.get_config().base_level == LogLevel.DEBUG
+        try:
+            assert logger.get_config() is config
+            assert logger.get_config().base_level == LogLevel.DEBUG
+        finally:
+            logger.shutdown()
 
 
 class TestLoggerValidation:
@@ -414,6 +447,61 @@ class TestLoggerValidation:
         """Given a non-``BaseLogHandler`` object, construction raises TypeError."""
         with pytest.raises(TypeError, match="BaseLogHandler"):
             Logger(handlers=["not-a-handler"])  # ty: ignore[invalid-argument-type]
+
+    def test_init_validates_all_handlers_before_opening_any(
+        self, tmp_path: Path
+    ) -> None:
+        """A later invalid handler prevents earlier handlers from being opened."""
+        file_handler = FileLogHandler(str(tmp_path / "never_opened.txt"), create=True)
+        with pytest.raises(TypeError, match="BaseLogHandler"):
+            Logger(handlers=[file_handler, "not-a-handler"])  # ty: ignore[invalid-argument-type]
+        assert file_handler._file is None
+        assert not file_handler._is_open
+        assert not (tmp_path / "never_opened.txt").exists()
+
+    def test_init_closes_already_opened_handlers_on_open_failure(
+        self, tmp_path: Path
+    ) -> None:
+        """If a later handler fails to open, previously opened handlers are closed cleanly."""
+        first = FileLogHandler(str(tmp_path / "first.txt"), create=True)
+        missing = FileLogHandler(str(tmp_path / "missing.txt"), create=False)
+        with pytest.raises(FileNotFoundError):
+            Logger(handlers=[first, missing])
+        assert first._file is None
+        assert not first._is_open
+
+    def test_unclosed_logger_is_reclaimed_by_gc(self) -> None:
+        """The atexit hook does not strongly retain an unclosed Logger."""
+
+        def make_ref() -> weakref.ref[Logger]:
+            logger = Logger(config=LoggerConfig(do_stdout=False))
+            assert logger._atexit_finalizer.atexit is False
+            return weakref.ref(logger)
+
+        ref = make_ref()
+        gc.collect()
+        assert ref() is None
+
+    @pytest.mark.parametrize("invalid_level", [999, -1, True, False, 2.0, "DEBUG"])
+    def test_set_log_level_validates_before_emitting_debug_log(
+        self, invalid_level: object
+    ) -> None:
+        """Invalid levels raise before emitting a misleading debug log."""
+        handler = RecordingHandler()
+        config = LoggerConfig(
+            base_level=LogLevel.DEBUG,
+            do_stdout=False,
+            flush_on_size=True,
+            flush_size_threshold=1,
+        )
+        logger = Logger(config=config, handlers=[handler])
+        try:
+            with pytest.raises(ValueError):
+                logger.set_log_level(invalid_level)  # ty: ignore[invalid-argument-type]
+            assert handler.invocations == []
+            assert config.base_level == LogLevel.DEBUG
+        finally:
+            logger.shutdown()
 
     def test_empty_logger_no_handlers(self) -> None:
         """Given no handlers, logging is a no-op and does not raise."""

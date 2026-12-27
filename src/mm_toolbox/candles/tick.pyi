@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from mm_toolbox.candles.base import BaseCandles, Trade
 
+__all__ = ["TickCandles"]
+
 class TickCandles(BaseCandles):
     """Candle aggregator with fixed-trade-count buckets."""
 

@@ -17,6 +17,8 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import multiprocessing
+import multiprocessing.queues
+import multiprocessing.synchronize
 import os
 import sys
 import threading
@@ -234,10 +236,10 @@ def _worker_emit_burst(
     message_size: int,
     duration_sec: float,
     flush_interval_s: float,
-    start_barrier: multiprocessing.Barrier,
-    start_event: multiprocessing.Event,
+    start_barrier: multiprocessing.synchronize.Barrier,
+    start_event: multiprocessing.synchronize.Event,
     startup_timeout_s: float,
-    result_queue: multiprocessing.Queue,
+    result_queue: multiprocessing.queues.Queue[WorkerResult],
 ) -> None:
     """Worker process: emit INFO logs as fast as possible for fixed duration."""
     logger = None
@@ -644,6 +646,7 @@ class AdvancedLoggingBenchmark(BenchmarkRunner[AdvancedLoggingBenchmarkConfig]):
         fixed_message_size: int,
     ) -> tuple[list[AxisSummary], list[tuple[int, BenchmarkStatistics]]]:
         """Run one sweep axis and return aggregate rows + per-point stats."""
+        stats = self._require_stats()
         rows: list[AxisSummary] = []
         per_value_stats: list[tuple[int, BenchmarkStatistics]] = []
         repeats = max(1, self.config.num_operations)
@@ -685,7 +688,7 @@ class AdvancedLoggingBenchmark(BenchmarkRunner[AdvancedLoggingBenchmarkConfig]):
                 scenario_samples.append(sample)
 
                 self._record_sample(
-                    self.stats,
+                    stats,
                     produced_operation=f"{axis}.produced_ns_per_msg(value={value})",
                     consumed_operation=f"{axis}.consumed_ns_per_msg(value={value})",
                     sample=sample,
@@ -702,8 +705,9 @@ class AdvancedLoggingBenchmark(BenchmarkRunner[AdvancedLoggingBenchmarkConfig]):
 
         return rows, per_value_stats
 
-    def _run_benchmark_suite(self, _subject: None) -> None:
+    def _run_benchmark_suite(self, subject: None) -> None:
         """Run selected benchmark axes."""
+        _ = subject
         if self.config.axis in ("both", "message-size"):
             rows, stats = self._run_axis_sweep(
                 axis="message-size",

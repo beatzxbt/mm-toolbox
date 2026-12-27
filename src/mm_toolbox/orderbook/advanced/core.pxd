@@ -19,6 +19,7 @@ cdef class CoreAdvancedOrderbook:
         int _snapshot_bid_order
         int _delta_ask_order
         int _delta_bid_order
+        bint _is_initialized
 
         OrderbookLadder _bids
         OrderbookLadder _asks

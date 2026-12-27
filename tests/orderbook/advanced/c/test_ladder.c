@@ -615,7 +615,60 @@ static MunitResult test_apply_sorted_deltas_duplicate_ticks_descending(const Mun
     return MUNIT_OK;
 }
 
+/** @test Empty and zero-capacity ladders return NULL safely instead of UB/SIGFPE. */
+static MunitResult test_empty_and_zero_capacity_guards(const MunitParameter params[] MUNIT_UNUSED, void* data MUNIT_UNUSED) {
+    OrderbookEntry levels[4];
+    OrderbookEntry scratch[4];
+    OrderbookLevel exported[4];
+    OrderbookEntry entry = make_entry(100.0, 1.0, 1);
+
+    OrderbookLadderData zero_cap = {
+        .num_levels = 0,
+        .max_levels = 0,
+        .levels = levels,
+        .head = 0,
+        .is_price_ascending = 1
+    };
+    munit_assert_ptr_null(c_ladder_at(&zero_cap, 0));
+    munit_assert_ptr_null(c_ladder_top(&zero_cap));
+    munit_assert_ptr_null(c_ladder_bottom(&zero_cap));
+    munit_assert_ptr_null(c_ladder_at(NULL, 0));
+    munit_assert_ptr_null(c_ladder_top(NULL));
+    munit_assert_ptr_null(c_ladder_bottom(NULL));
+
+    c_ladder_insert_entry(&zero_cap, 0, &entry);
+    c_ladder_roll_right(&zero_cap, 0);
+    c_ladder_roll_left(&zero_cap, 0);
+    c_ladder_export_levels(exported, &zero_cap, TICK_SIZE, LOT_SIZE);
+    c_ladder_apply_sorted_deltas(&zero_cap, &entry, 1, scratch);
+    munit_assert_uint64(c_ladder_ask_seek_start(&zero_cap, 100), ==, 0);
+    munit_assert_uint64(c_ladder_bid_seek_start(&zero_cap, 100), ==, 0);
+
+    OrderbookLadderData empty = {
+        .num_levels = 0,
+        .max_levels = 4,
+        .levels = levels,
+        .head = 0,
+        .is_price_ascending = 1
+    };
+    munit_assert_ptr_not_null(c_ladder_at(&empty, 0));
+    munit_assert_ptr_null(c_ladder_top(&empty));
+    munit_assert_ptr_null(c_ladder_bottom(&empty));
+    c_ladder_roll_right(&empty, 0);
+    c_ladder_roll_left(&empty, 0);
+    munit_assert_uint64(empty.num_levels, ==, 0);
+    munit_assert_uint64(empty.head, ==, 0);
+
+    /* Single-element roll_left is a safe no-op leaving head unchanged. */
+    c_ladder_insert_entry(&empty, 0, &entry);
+    empty.num_levels = 1;
+    c_ladder_roll_left(&empty, 0);
+    munit_assert_uint64(empty.head, ==, 0);
+    return MUNIT_OK;
+}
+
 static MunitTest ladder_tests[] = {
+    { "/guards/empty_and_zero_capacity", test_empty_and_zero_capacity_guards, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/apply_sorted_deltas/duplicate_ticks", test_apply_sorted_deltas_duplicate_ticks, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/apply_sorted_deltas/duplicate_ticks_descending", test_apply_sorted_deltas_duplicate_ticks_descending, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },
     { "/roll_right/at_start", test_roll_right_at_start, NULL, NULL, MUNIT_TEST_OPTION_NONE, NULL },

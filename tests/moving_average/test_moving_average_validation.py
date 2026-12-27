@@ -238,3 +238,80 @@ def test_fast_mode_omits_output_history_allocation(ma_cls: type[MovingAverage]) 
     finally:
         if not was_tracing:
             tracemalloc.stop()
+
+
+@pytest.mark.parametrize("ma_cls", MA_CLASSES)
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        np.empty(0),
+        np.array([1.0, np.nan, 3.0]),
+        np.array([1.0, np.inf, 3.0]),
+        np.ones((2, 2)),
+    ],
+    ids=["empty", "nan", "inf", "matrix"],
+)
+def test_cold_failed_initialize_stays_cold(
+    ma_cls: type[MovingAverage],
+    invalid: np.ndarray,
+) -> None:
+    """A failed ``initialize()`` on a cold MA leaves it completely cold."""
+    ma = ma_cls(window=3)
+    with pytest.raises(ValueError):
+        ma.initialize(invalid)
+    assert ma.get_value() == 0.0
+    assert len(ma) == 0
+    if ma_cls in (SimpleMovingAverage, WeightedMovingAverage):
+        with pytest.raises(ValueError, match="initialized"):
+            ma.next(5.0)
+        with pytest.raises(ValueError, match="initialized"):
+            ma.update(5.0)
+    else:
+        assert ma.next(42.0) == 42.0
+        assert ma.get_value() == 0.0
+        assert len(ma) == 0
+        assert ma.update(42.0) == 42.0
+        np.testing.assert_array_equal(ma.get_values(), [42.0])
+
+
+@pytest.mark.parametrize(
+    "ma_cls", [ExponentialMovingAverage, TimeExponentialMovingAverage]
+)
+@pytest.mark.parametrize("window", [2, 3, 4, 5, 7])
+@pytest.mark.parametrize("is_fast", [False, True])
+def test_ema_and_tema_reinitialize_discards_wrapped_state(
+    ma_cls: type[MovingAverage],
+    window: int,
+    is_fast: bool,
+) -> None:
+    """Re-initializing EMA/TEMA after wrapping output history matches a fresh instance."""
+    ma = ma_cls(window=window, is_fast=is_fast)
+    ma.initialize(np.arange(1.0, window + 1.0, dtype=np.float64))
+    if isinstance(ma, TimeExponentialMovingAverage):
+        ts = 1_000_000_000
+        set_time_ns(ma, ts)
+        for step in range(1, 3 * window + 1):
+            ts += 250_000_000
+            update_at(ma, float(step * 10), ts)
+    else:
+        for step in range(1, 3 * window + 1):
+            ma.update(float(step * 10))
+
+    fresh_seed = np.array([100.0, 200.0], dtype=np.float64)
+    fresh = ma_cls(window=window, is_fast=is_fast)
+    assert ma.initialize(fresh_seed) == fresh.initialize(fresh_seed)
+    if not is_fast:
+        np.testing.assert_array_equal(ma.get_values(), fresh.get_values())
+
+    if isinstance(ma, TimeExponentialMovingAverage) and isinstance(
+        fresh, TimeExponentialMovingAverage
+    ):
+        set_time_ns(ma, 10_000_000_000)
+        set_time_ns(fresh, 10_000_000_000)
+        assert update_at(ma, 300.0, 11_000_000_000) == update_at(
+            fresh, 300.0, 11_000_000_000
+        )
+    else:
+        assert ma.update(300.0) == fresh.update(300.0)
+    if not is_fast:
+        np.testing.assert_array_equal(ma.get_values(), fresh.get_values())

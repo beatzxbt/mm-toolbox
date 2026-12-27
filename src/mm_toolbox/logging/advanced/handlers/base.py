@@ -7,6 +7,7 @@ import contextlib
 import sys
 import threading
 import traceback
+import weakref
 from abc import ABC, abstractmethod
 from concurrent.futures import Future, wait
 from typing import TYPE_CHECKING
@@ -33,6 +34,60 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine
 
 
+class _LoopState:
+    """Mutable loop/session state kept outside the handler to avoid GC cycles."""
+
+    __slots__ = ("loop", "thread", "http_session")
+
+    def __init__(self) -> None:
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.thread: threading.Thread | None = None
+        self.http_session: HTTPSession | None = None
+
+
+def _run_handler_loop(state: _LoopState, loop: asyncio.AbstractEventLoop) -> None:
+    """Run a handler's dedicated event loop without referencing the handler."""
+    asyncio.set_event_loop(loop)
+    try:
+        loop.run_forever()
+    finally:
+        pending = asyncio.all_tasks(loop)
+        for task in pending:
+            task.cancel()
+        if pending:
+            with contextlib.suppress(Exception):
+                loop.run_until_complete(
+                    asyncio.wait_for(
+                        asyncio.gather(*pending, return_exceptions=True),
+                        timeout=CLEANUP_TIMEOUT_S,
+                    )
+                )
+        session = state.http_session
+        state.http_session = None
+        if session is not None and not session.closed:
+            with contextlib.suppress(Exception):
+                loop.run_until_complete(
+                    asyncio.wait_for(session.close(), timeout=CLEANUP_TIMEOUT_S)
+                )
+        loop.close()
+        asyncio.set_event_loop(None)
+
+
+def _finalize_loop_state(state: _LoopState) -> None:
+    """Stop the daemon loop and join its thread when an unclosed handler is GC'd."""
+    loop = state.loop
+    thread = state.thread
+    if loop is not None and not loop.is_closed():
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(loop.stop)
+    if (
+        thread is not None
+        and thread.is_alive()
+        and thread is not threading.current_thread()
+    ):
+        thread.join(timeout=SHUTDOWN_TIMEOUT_S)
+
+
 class BaseLogHandler(ABC):
     """Abstract base class for log handlers.
 
@@ -51,10 +106,8 @@ class BaseLogHandler(ABC):
 
         """
         self._encode_json: Callable[[object], bytes] | None = None
-        self._http_session: HTTPSession | None = None
-        self._ev_loop: asyncio.AbstractEventLoop | None = None
+        self._loop_state = _LoopState()
         self._ev_loop_lock = threading.Lock()
-        self._loop_thread: threading.Thread | None = None
         self._primary_config: LoggerConfig | None = None
         self._futures: set[Future[object]] = set()
         self._futures_lock = threading.Lock()
@@ -62,6 +115,31 @@ class BaseLogHandler(ABC):
         self._closed = False
         self._lifecycle_lock = threading.RLock()
         self._on_error: Callable[[BaseException, str], None] | None = None
+        self._finalizer = weakref.finalize(self, _finalize_loop_state, self._loop_state)
+
+    @property
+    def _http_session(self) -> HTTPSession | None:
+        return self._loop_state.http_session
+
+    @_http_session.setter
+    def _http_session(self, value: HTTPSession | None) -> None:
+        self._loop_state.http_session = value
+
+    @property
+    def _ev_loop(self) -> asyncio.AbstractEventLoop | None:
+        return self._loop_state.loop
+
+    @_ev_loop.setter
+    def _ev_loop(self, value: asyncio.AbstractEventLoop | None) -> None:
+        self._loop_state.loop = value
+
+    @property
+    def _loop_thread(self) -> threading.Thread | None:
+        return self._loop_state.thread
+
+    @_loop_thread.setter
+    def _loop_thread(self, value: threading.Thread | None) -> None:
+        self._loop_state.thread = value
 
     @property
     def encode_json(self) -> Callable[[object], bytes]:
@@ -98,46 +176,25 @@ class BaseLogHandler(ABC):
 
         Returns:
             asyncio.AbstractEventLoop: Event loop used by this handler.
+
+        Raises:
+            RuntimeError: If the handler has already been closed.
         """
-        with self._ev_loop_lock:
-            if self._ev_loop is None or self._ev_loop.is_closed():
-                # Python 3.14: Manual loop creation is required because
-                # this runs in a dedicated background thread for long-lived
-                # async I/O, not the main thread where asyncio.run() is used.
-                loop = asyncio.new_event_loop()
-                self._ev_loop = loop
-
-                def _runner() -> None:
-                    asyncio.set_event_loop(loop)
-                    try:
-                        loop.run_forever()
-                    finally:
-                        pending = asyncio.all_tasks(loop)
-                        for task in pending:
-                            task.cancel()
-                        if pending:
-                            with contextlib.suppress(Exception):
-                                loop.run_until_complete(
-                                    asyncio.wait_for(
-                                        asyncio.gather(
-                                            *pending, return_exceptions=True
-                                        ),
-                                        timeout=CLEANUP_TIMEOUT_S,
-                                    )
-                                )
-                        session = self._http_session
-                        if session is not None and not session.closed:
-                            with contextlib.suppress(Exception):
-                                loop.run_until_complete(
-                                    asyncio.wait_for(
-                                        session.close(), timeout=CLEANUP_TIMEOUT_S
-                                    )
-                                )
-                        loop.close()
-
-                self._loop_thread = threading.Thread(target=_runner, daemon=True)
-                self._loop_thread.start()
-            return self._ev_loop
+        with self._lifecycle_lock:
+            if self._closed:
+                raise RuntimeError("handler is closed")
+            with self._ev_loop_lock:
+                if self._loop_state.loop is None or self._loop_state.loop.is_closed():
+                    loop = asyncio.new_event_loop()
+                    self._loop_state.loop = loop
+                    thread = threading.Thread(
+                        target=_run_handler_loop,
+                        args=(self._loop_state, loop),
+                        daemon=True,
+                    )
+                    self._loop_state.thread = thread
+                    thread.start()
+                return self._loop_state.loop
 
     def _run_coro(self, coro: "Coroutine[object, None, object]") -> Future[object]:
         """Submit a coroutine to the handler's dedicated event loop.
@@ -310,6 +367,18 @@ class BaseLogHandler(ABC):
             self._closed = True
             with self._futures_lock:
                 pending = [fut for fut in self._futures if not fut.done()]
+            with self._ev_loop_lock:
+                loop = self._loop_state.loop
+                thread = self._loop_state.thread
+
+        on_loop_thread = thread is threading.current_thread()
+        if on_loop_thread:
+            for fut in pending:
+                fut.cancel()
+            if loop is not None and not loop.is_closed():
+                loop.stop()
+            return
+
         if pending:
             _, still_pending = wait(
                 pending, timeout=max(0.0, deadline - (time_monotonic_ns() / 1e9))
@@ -324,33 +393,21 @@ class BaseLogHandler(ABC):
                     "close",
                 )
 
-        loop = self._ev_loop
         if loop is not None and not loop.is_closed():
+            session = self._loop_state.http_session
             remaining = max(0.0, deadline - (time_monotonic_ns() / 1e9))
             if (
                 remaining > 0
                 and loop.is_running()
-                and self._http_session is not None
-                and not self._http_session.closed
+                and session is not None
+                and not session.closed
             ):
                 try:
-                    fut = asyncio.run_coroutine_threadsafe(
-                        self._http_session.close(), loop
-                    )
+                    fut = asyncio.run_coroutine_threadsafe(session.close(), loop)
                     fut.result(timeout=remaining)
                 except Exception as exc:
                     self._handle_exception(exc, "handler close")
             with contextlib.suppress(RuntimeError):
                 loop.call_soon_threadsafe(loop.stop)
-        if (
-            self._loop_thread
-            and self._loop_thread.is_alive()
-            and self._loop_thread is not threading.current_thread()
-        ):
-            self._loop_thread.join(
-                timeout=max(0.0, deadline - (time_monotonic_ns() / 1e9))
-            )
-
-    def __del__(self):
-        with contextlib.suppress(Exception):
-            self.close()
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=max(0.0, deadline - (time_monotonic_ns() / 1e9)))

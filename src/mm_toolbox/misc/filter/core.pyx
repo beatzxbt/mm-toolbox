@@ -27,8 +27,11 @@ cdef class DataBoundsFilter:
         ):
             raise ValueError("threshold_pct must be finite and in (0, 100)")
         self._threshold = threshold_pct / 100.0
+        if self._threshold <= 0.0:
+            raise ValueError("threshold_pct is too small and underflows to 0")
         self._lower_bound = 0.0
         self._upper_bound = 0.0
+        self._initialized = False
 
     cpdef void reset(self, double value):
         """Reset bounds centered on value."""
@@ -37,6 +40,7 @@ cdef class DataBoundsFilter:
         cdef double radius = fabs(value) * self._threshold
         self._lower_bound = value - radius
         self._upper_bound = value + radius
+        self._initialized = True
 
     cpdef bint check_and_update(self, double value, bint reset=False):
         """Return True if bounds were (re)initialized or updated.
@@ -46,7 +50,7 @@ cdef class DataBoundsFilter:
         """
         if not isfinite(value):
             raise ValueError("value must be finite")
-        if reset:
+        if reset or not self._initialized:
             self.reset(value)
             return True
 

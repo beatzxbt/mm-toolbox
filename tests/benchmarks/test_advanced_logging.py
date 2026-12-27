@@ -2,6 +2,7 @@
 
 from queue import Queue
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
@@ -22,10 +23,10 @@ def test_worker_reports_constructor_failure_and_aborts_startup(monkeypatch):
         32,
         0,
         1,
-        SimpleNamespace(abort=lambda: aborted.append(True)),
-        None,
+        cast(Any, SimpleNamespace(abort=lambda: aborted.append(True))),
+        cast(Any, None),
         1,
-        results,
+        cast(Any, results),
     )
     result = results.get_nowait()
     assert result.name == "W0"
@@ -64,10 +65,10 @@ def test_worker_status_is_emitted_after_shutdown_with_exact_transport_stats(
         32,
         0,
         1,
-        SimpleNamespace(wait=lambda **kwargs: None),
-        SimpleNamespace(wait=lambda **kwargs: True),
+        cast(Any, SimpleNamespace(wait=lambda **kwargs: None)),
+        cast(Any, SimpleNamespace(wait=lambda **kwargs: True)),
         1,
-        results,
+        cast(Any, results),
     )
     result = results.get_nowait()
     assert events == ["shutdown"]

@@ -5,6 +5,8 @@ default calculation, normalization, length, ordering, scaling behavior,
 edge cases, and numerical properties.
 """
 
+from typing import Any, cast
+
 import numpy as np
 import pytest
 
@@ -52,6 +54,17 @@ class TestLogarithmicWeightsBasic:
         for num in [3, 5, 10, 20]:
             result = logarithmic_weights(num)
             assert result[0] == pytest.approx(0.0, abs=1e-12)
+
+    def test_non_normalized_weights(self):
+        """Given normalized=False, returns raw np.log(1..num) weights matching normalized ratio."""
+        num = 6
+        raw = logarithmic_weights(num, normalized=False)
+        norm = logarithmic_weights(num, normalized=True)
+        expected_raw = np.log(np.arange(1, num + 1, dtype=np.float64))
+
+        assert raw.dtype == np.float64
+        np.testing.assert_allclose(raw, expected_raw, rtol=1e-12, atol=0.0)
+        np.testing.assert_allclose(norm, raw / raw.sum(), rtol=1e-12, atol=0.0)
 
 
 class TestLogarithmicWeightsScaling:
@@ -108,17 +121,14 @@ class TestLogarithmicWeightsScaling:
 class TestLogarithmicWeightsEdgeCases:
     """Layer 1: Test edge cases and error handling."""
 
-    def test_invalid_num_values(self):
-        """Given invalid num values, When logarithmic_weights called, Then raises ValueError."""
-        # num <= 1 should raise ValueError
-        with pytest.raises(ValueError):
-            logarithmic_weights(1)
-
-        with pytest.raises(ValueError):
-            logarithmic_weights(0)
-
-        with pytest.raises(ValueError):
-            logarithmic_weights(-1)
+    @pytest.mark.parametrize(
+        "bad_num",
+        [1, 0, -1, True, False, 2.0, 2.5, float("nan"), float("inf"), "5"],
+    )
+    def test_invalid_num_values(self, bad_num: object):
+        """Given non-integer, bool, NaN, or <= 1 num values, Raises ValueError."""
+        with pytest.raises(ValueError, match="Invalid number of weights"):
+            logarithmic_weights(cast(Any, bad_num))
 
     def test_minimum_valid_num(self):
         """Given minimum valid num, When logarithmic_weights called, Then returns 2-element array."""
@@ -184,22 +194,14 @@ class TestLogarithmicWeightsNumerical:
             assert result[i] <= result[i + 1]
 
     def test_logarithmic_curve_properties(self):
-        """Given num, When logarithmic_weights called, Then differences decrease (log curve flattens)."""
+        """Given num, When logarithmic_weights called, Then consecutive differences strictly decrease."""
         num = 10
         result = logarithmic_weights(num)
-
-        # Calculate differences between consecutive weights
         diffs = np.diff(result)
 
-        # Differences should generally decrease (logarithmic curve flattens)
-        # Allow some tolerance for numerical precision
-        decreasing_count = 0
-        for i in range(len(diffs) - 1):
-            if diffs[i] >= diffs[i + 1]:
-                decreasing_count += 1
-
-        # Most differences should be decreasing (characteristic of log curve)
-        assert decreasing_count >= len(diffs) // 2
+        # log(k+1) - log(k) = log(1 + 1/k) is strictly decreasing in k
+        assert np.all(diffs > 0)
+        assert np.all(np.diff(diffs) < 0)
 
     def test_weight_distribution_characteristics(self):
         """Given num, When logarithmic_weights called, Then weight concentrated in later positions."""
@@ -238,15 +240,9 @@ class TestLogarithmicWeightsComparison:
         assert np.all(np.diff(large) >= 0)
 
     def test_convergence_properties(self):
-        """Given increasing sizes, When logarithmic_weights called, Then max weight decreases."""
+        """Given increasing sizes, When logarithmic_weights called, Then max weight strictly decreases."""
         sizes = [5, 10, 20, 50]
-        max_weights = []
+        max_weights = [logarithmic_weights(size)[-1] for size in sizes]
 
-        for size in sizes:
-            result = logarithmic_weights(size)
-            max_weights.append(result[-1])
-
-        # Maximum weights should generally decrease as size increases
-        # (more weights to distribute among)
         for i in range(len(max_weights) - 1):
-            assert max_weights[i] >= max_weights[i + 1] * 0.8  # Allow some tolerance
+            assert max_weights[i] > max_weights[i + 1]

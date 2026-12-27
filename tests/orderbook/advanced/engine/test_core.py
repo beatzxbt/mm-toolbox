@@ -8,8 +8,10 @@ These are Layer 3 (integration) tests executed via the compiled Cython test modu
 
 from __future__ import annotations
 
+from importlib import import_module
 import os
 import sys
+from typing import Any
 
 import pytest
 
@@ -20,7 +22,7 @@ if test_dir not in sys.path:
     sys.path.insert(0, test_dir)
 
 try:
-    import cython_test_core as _native
+    _native: Any = import_module("cython_test_core")
 except ImportError as e:
     pytest.skip(f"Native Cython test module not built: {e}", allow_module_level=True)
 
@@ -59,7 +61,7 @@ def test_core_init_zero_levels():
 
 
 def test_core_init_single_level():
-    """Given num_levels=1, When initializing core, Then succeeds."""
+    """Given num_levels below minimum 4, When initializing core, Then raises ValueError."""
     _native.test_core_init_single_level()
 
 

@@ -1,6 +1,7 @@
 #include "shm_core.h"
 #include "shm_helpers.h"
 #include "../../../time/ctime_impl.h"
+#include <sched.h>
 
 uint64_t shm_record_span(uint64_t len) {
     if (len > UINT64_MAX - 15) return 0;
@@ -72,12 +73,25 @@ int shm_producer_insert(ShmProducerContext* ctx, const unsigned char* payload,
 }
 
 int shm_snapshot_begin(ShmConsumerContext* ctx, uint64_t* read_out, uint64_t* write_out) {
-    uint64_t read = __atomic_load_n(&ctx->hdr->read_pos, __ATOMIC_ACQUIRE);
-    uint64_t write = __atomic_load_n(&ctx->hdr->write_pos, __ATOMIC_ACQUIRE);
-    if (read > write || write - read > ctx->capacity || ((read | write) & 7)) return 0;
-    *read_out = read;
-    *write_out = write;
-    return 1;
+    int spins = 0;
+    int spin_limit = ctx->spin_wait > 0 ? ctx->spin_wait : 64;
+    for (;;) {
+        uint64_t read = __atomic_load_n(&ctx->hdr->read_pos, __ATOMIC_ACQUIRE);
+        uint64_t write = __atomic_load_n(&ctx->hdr->write_pos, __ATOMIC_ACQUIRE);
+        if (read <= write && write - read <= ctx->capacity && ((read | write) & 7) == 0) {
+            *read_out = read;
+            *write_out = write;
+            return 1;
+        }
+        /* Treat as corrupt only when read_pos did not advance concurrently. */
+        if (__atomic_load_n(&ctx->hdr->read_pos, __ATOMIC_ACQUIRE) == read) {
+            return 0;
+        }
+        if (++spins >= spin_limit) {
+            sched_yield();
+            spins = 0;
+        }
+    }
 }
 
 int shm_snapshot_record(ShmConsumerContext* ctx, uint64_t pos, uint64_t write,
@@ -104,6 +118,8 @@ int shm_snapshot_valid(ShmConsumerContext* ctx, uint64_t read) {
 }
 
 uint64_t shm_message_count(ShmConsumerContext* ctx) {
+    int spins = 0;
+    int spin_limit = ctx->spin_wait > 0 ? ctx->spin_wait : 64;
     for (;;) {
         uint64_t read, write, pos, len, count = 0;
         int valid = 1;
@@ -114,18 +130,71 @@ uint64_t shm_message_count(ShmConsumerContext* ctx) {
             count++;
         }
         if (shm_snapshot_valid(ctx, read)) return valid ? count : 0;
+        if (++spins >= spin_limit) {
+            sched_yield();
+            spins = 0;
+        }
     }
+}
+
+int shm_is_full(ShmHeader* hdr, uint64_t capacity) {
+    int spins = 0;
+    for (;;) {
+        uint64_t read = __atomic_load_n(&hdr->read_pos, __ATOMIC_ACQUIRE);
+        uint64_t write = __atomic_load_n(&hdr->write_pos, __ATOMIC_ACQUIRE);
+        if (read <= write && write - read <= capacity && ((read | write) & 7) == 0) {
+            return capacity - (write - read) < 8;
+        }
+        if (__atomic_load_n(&hdr->read_pos, __ATOMIC_ACQUIRE) == read) {
+            return 0;
+        }
+        if (++spins >= 64) {
+            sched_yield();
+            spins = 0;
+        }
+    }
+}
+
+int shm_consumer_peek_status(ShmConsumerContext* ctx, uint64_t* len_out,
+                             uint64_t* read_out) {
+    uint64_t read, write, len;
+    int rec_ok;
+    if (!shm_snapshot_begin(ctx, &read, &write)) return SHM_PEEK_EMPTY;
+    if (read == write) return SHM_PEEK_EMPTY;
+    rec_ok = shm_snapshot_record(ctx, read, write, &len);
+    if (!shm_snapshot_valid(ctx, read)) return SHM_PEEK_RETRY;
+    if (!rec_ok) return SHM_PEEK_EMPTY;
+    *len_out = len;
+    *read_out = read;
+    return SHM_PEEK_OK;
+}
+
+int shm_consumer_peek_bounded(ShmConsumerContext* ctx, uint64_t end_write_pos,
+                              uint64_t* len_out, uint64_t* read_out) {
+    uint64_t read, write, len;
+    int rec_ok;
+    if (!shm_snapshot_begin(ctx, &read, &write)) return SHM_PEEK_EMPTY;
+    if (read == write || read >= end_write_pos) return SHM_PEEK_EMPTY;
+    rec_ok = shm_snapshot_record(ctx, read, write, &len);
+    if (!shm_snapshot_valid(ctx, read)) return SHM_PEEK_RETRY;
+    if (!rec_ok) return SHM_PEEK_EMPTY;
+    *len_out = len;
+    *read_out = read;
+    return SHM_PEEK_OK;
 }
 
 int shm_consumer_peek_available(ShmConsumerContext* ctx, uint64_t* len_out,
                                 uint64_t* read_out) {
-    uint64_t read, write, len;
-    if (!shm_snapshot_begin(ctx, &read, &write) ||
-        !shm_snapshot_record(ctx, read, write, &len) ||
-        !shm_snapshot_valid(ctx, read)) return 0;
-    *len_out = len;
-    *read_out = read;
-    return 1;
+    int spins = 0;
+    int spin_limit = ctx->spin_wait > 0 ? ctx->spin_wait : 64;
+    for (;;) {
+        int status = shm_consumer_peek_status(ctx, len_out, read_out);
+        if (status != SHM_PEEK_RETRY) return status == SHM_PEEK_OK;
+        if (++spins >= spin_limit) {
+            sched_yield();
+            spins = 0;
+        }
+    }
 }
 
 int shm_consumer_consume(ShmConsumerContext* ctx, unsigned char* dst,
@@ -140,4 +209,25 @@ int shm_consumer_consume(ShmConsumerContext* ctx, unsigned char* dst,
     __atomic_store_n(&ctx->hdr->latest_consume_time_ns,
                      (uint64_t)c_time_monotonic_ns(), __ATOMIC_RELEASE);
     return 1;
+}
+
+void shm_consumer_clear(ShmConsumerContext* ctx) {
+    int spins = 0;
+    int spin_limit = ctx->spin_wait > 0 ? ctx->spin_wait : 64;
+    for (;;) {
+        uint64_t read, write;
+        if (!shm_snapshot_begin(ctx, &read, &write)) return;
+        if (read == write) return;
+        uint64_t expected = read;
+        if (__atomic_compare_exchange_n(&ctx->hdr->read_pos, &expected, write,
+                                        0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&ctx->hdr->latest_consume_time_ns,
+                             (uint64_t)c_time_monotonic_ns(), __ATOMIC_RELEASE);
+            return;
+        }
+        if (++spins >= spin_limit) {
+            sched_yield();
+            spins = 0;
+        }
+    }
 }

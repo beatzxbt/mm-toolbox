@@ -26,11 +26,18 @@ def ema_weights(
     Raises:
         ValueError: If ``window`` is <= 1 or ``alpha`` is outside [0, 1].
     """
-    if window <= 1:
-        raise ValueError(f"Invalid window size; expected > 1 but got {window}.")
+    if isinstance(window, bool) or not isinstance(window, int) or window <= 1:
+        raise ValueError(
+            f"Invalid window size; expected integer > 1 but got {window!r}."
+        )
 
     alpha = alpha if alpha is not None else 2.0 / float(window + 1)
-    if not isfinite(alpha) or not 0.0 <= alpha <= 1.0:
+    if (
+        isinstance(alpha, bool)
+        or not isinstance(alpha, (int, float))
+        or not isfinite(alpha)
+        or not 0.0 <= alpha <= 1.0
+    ):
         raise ValueError("alpha must be finite and in [0, 1]")
 
     if normalized and alpha == 0.0:

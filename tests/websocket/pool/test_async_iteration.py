@@ -6,9 +6,10 @@ over deduplicated messages from its underlying connections.
 Key coverage:
 - Basic async iteration yields messages from the pool ringbuffer.
 - Arrival validation (all expected payloads arrive, ordering is relaxed).
-- Disconnect handling: iteration can be cancelled after pool connections drop.
+- H1: Disconnect handling when auto_reconnect=False drains buffered messages
+  and raises StopAsyncIteration instead of deadlocking.
 - StopAsyncIteration raised after pool.close().
-- Timeout behavior: __anext__ returns promptly once the pool is closed.
+- Prompt wake-up of __anext__ when pool closes.
 """
 
 from __future__ import annotations
@@ -17,7 +18,9 @@ import asyncio
 
 import pytest
 
+from mm_toolbox.websocket.connection import ConnectionState
 from mm_toolbox.websocket.pool import WsPool, WsPoolConfig
+from tests.websocket.conftest import _until
 
 
 def noop_message_handler(msg: bytes) -> None:
@@ -45,6 +48,7 @@ class TestWsPoolAsyncIteration:
             seen: set[bytes] = set()
 
             async with pool:
+                await _until(lambda: len(basic_server._clients) >= 2)
 
                 async def _collector() -> None:
                     async for msg in pool:
@@ -54,11 +58,15 @@ class TestWsPoolAsyncIteration:
                             break
 
                 collect_task = asyncio.create_task(_collector())
-                await asyncio.sleep(0.2)
-                await basic_server.send_to_all_clients(b"p1")
-                await basic_server.send_to_all_clients(b"p2")
-                await basic_server.send_to_all_clients(b"p3")
-                await asyncio.wait_for(collect_task, timeout=3.0)
+                try:
+                    await basic_server.send_to_all_clients(b"p1")
+                    await basic_server.send_to_all_clients(b"p2")
+                    await basic_server.send_to_all_clients(b"p3")
+                    await asyncio.wait_for(collect_task, timeout=3.0)
+                finally:
+                    if not collect_task.done():
+                        collect_task.cancel()
+                        await asyncio.gather(collect_task, return_exceptions=True)
 
             assert seen == expected
 
@@ -67,10 +75,7 @@ class TestWsPoolAsyncIteration:
         basic_server,
         connection_config_factory,
     ) -> None:
-        """Given a pool with 2 connections, When multiple messages are broadcast, Then all arrive even if ordering varies.
-
-                Cross-connection scheduling means order is not guaranteed; the
-        important invariant is completeness, not sequence."""
+        """Given a pool with 2 connections, When multiple messages are broadcast, Then all arrive even if ordering varies."""
         async with basic_server:
             config = connection_config_factory(basic_server)
             pool_config = WsPoolConfig(num_connections=2, evict_interval_s=60)
@@ -82,6 +87,7 @@ class TestWsPoolAsyncIteration:
             seen: set[bytes] = set()
 
             async with pool:
+                await _until(lambda: len(basic_server._clients) >= 2)
 
                 async def _collector() -> None:
                     async for msg in pool:
@@ -91,10 +97,14 @@ class TestWsPoolAsyncIteration:
                             break
 
                 collect_task = asyncio.create_task(_collector())
-                await asyncio.sleep(0.2)
-                for payload in payloads:
-                    await basic_server.send_to_all_clients(payload)
-                await asyncio.wait_for(collect_task, timeout=3.0)
+                try:
+                    for payload in payloads:
+                        await basic_server.send_to_all_clients(payload)
+                    await asyncio.wait_for(collect_task, timeout=3.0)
+                finally:
+                    if not collect_task.done():
+                        collect_task.cancel()
+                        await asyncio.gather(collect_task, return_exceptions=True)
 
             assert seen == expected
 
@@ -103,25 +113,25 @@ class TestWsPoolAsyncIteration:
         server_send_close_frame,
         connection_config_factory,
     ) -> None:
-        """Given a pool connected to a close-frame server, When disconnects occur, Then the pending __anext__ either returns the last message or can be cancelled cleanly."""
+        """H1: With auto_reconnect=False, when all pool sockets disconnect, iteration drains then raises StopAsyncIteration."""
         async with server_send_close_frame:
-            config = connection_config_factory(server_send_close_frame)
+            config = connection_config_factory(
+                server_send_close_frame, auto_reconnect=False
+            )
             pool_config = WsPoolConfig(num_connections=2, evict_interval_s=60)
             pool = await WsPool.new(
                 config, on_message=noop_message_handler, pool_config=pool_config
             )
 
             async with pool:
-                collect_task = asyncio.create_task(pool.__anext__())
-                await asyncio.sleep(0.2)
+                await _until(lambda: len(server_send_close_frame._clients) >= 2)
                 pool.send_data(b"trigger-close", only_fastest=False)
-                await asyncio.sleep(0.2)
-                if collect_task.done():
-                    assert collect_task.result() == b"trigger-close"
-                else:
-                    collect_task.cancel()
-                    with pytest.raises(asyncio.CancelledError):
-                        await collect_task
+                first = await asyncio.wait_for(anext(pool), timeout=2.0)
+                assert first == b"trigger-close"
+                with pytest.raises(StopAsyncIteration):
+                    await asyncio.wait_for(anext(pool), timeout=2.0)
+                assert pool.get_connection_count() == 0
+                assert pool.get_state() == ConnectionState.DISCONNECTED
 
     async def test_anext_stop_async_iteration(
         self,
@@ -136,20 +146,16 @@ class TestWsPoolAsyncIteration:
                 config, on_message=noop_message_handler, pool_config=pool_config
             )
             async with pool:
-                await asyncio.sleep(0.2)
                 pool.close()
                 with pytest.raises(StopAsyncIteration):
-                    await pool.__anext__()
+                    await asyncio.wait_for(anext(pool), timeout=1.0)
 
     async def test_anext_timeout_behavior(
         self,
         basic_server,
         connection_config_factory,
     ) -> None:
-        """Given a closed pool, When __anext__ is called, Then it returns within 1.5 seconds.
-
-                This prevents the iterator from hanging indefinitely when the
-        underlying connections have all been torn down."""
+        """Given a pending __anext__ reader, When pool.close() is called, Then it wakes immediately with StopAsyncIteration."""
         async with basic_server:
             config = connection_config_factory(basic_server)
             pool_config = WsPoolConfig(num_connections=2, evict_interval_s=60)
@@ -157,10 +163,11 @@ class TestWsPoolAsyncIteration:
                 config, on_message=noop_message_handler, pool_config=pool_config
             )
             async with pool:
-                await asyncio.sleep(0.2)
+                reader = asyncio.create_task(anext(pool))
+                await asyncio.sleep(0)
                 start = asyncio.get_running_loop().time()
                 pool.close()
                 with pytest.raises(StopAsyncIteration):
-                    await pool.__anext__()
+                    await asyncio.wait_for(reader, timeout=1.5)
                 elapsed = asyncio.get_running_loop().time() - start
-                assert elapsed < 1.5
+                assert elapsed < 0.5

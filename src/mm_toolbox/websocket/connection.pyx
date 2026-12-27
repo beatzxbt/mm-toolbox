@@ -1,20 +1,22 @@
-import os
-import random
 import asyncio
+import itertools
 import logging
+import os
 import sys
-from typing import AsyncIterable, Self, Optional, cast
+from collections.abc import AsyncGenerator
+from typing import Optional, Self, cast
 
 from msgspec import Struct
-from picows import ws_connect
+from picows import WSProtocolError, ws_connect
 from picows.picows cimport (
-    WSFrame, 
-    WSTransport, 
-    WSListener, 
-    WSMsgType, 
+    WSCloseCode,
+    WSFrame,
+    WSListener,
+    WSMsgType,
+    WSTransport,
 )
 
-from mm_toolbox.time.time cimport time_ns, time_monotonic_ms, time_monotonic_ns
+from mm_toolbox.time.time cimport time_monotonic_ms, time_monotonic_ns
 from mm_toolbox.websocket.connection cimport ConnectionState
 from mm_toolbox.ringbuffer.bytes cimport BytesRingBuffer
 from mm_toolbox.moving_average.ema cimport ExponentialMovingAverage as Ema
@@ -23,6 +25,7 @@ DEFAULT_MAX_FRAME_SIZE = 1_048_576
 DEFAULT_LATENCY_PING_INTERVAL_MS = 1000
 DEFAULT_RECEIVE_BUFFER_CAPACITY = 4096
 DEFAULT_RECEIVE_BUFFER_MAX_BYTES = 16 * 1024 * 1024
+_CONN_ID_COUNTER = itertools.count(1)
 _logger = logging.getLogger(__name__)
 
 
@@ -60,14 +63,23 @@ class WsConnectionConfig(Struct):
     def __post_init__(self):
         if not (self.wss_url.startswith("wss://") or self.wss_url.startswith("ws://")):
             raise ValueError("Invalid wss_url; must start with 'ws://' or 'wss://'")
-        if self.max_frame_size <= 0:
+        if (
+            isinstance(self.max_frame_size, bool)
+            or not isinstance(self.max_frame_size, int)
+            or not 0 < self.max_frame_size <= 0x7FFFFFFF
+        ):
             raise ValueError(
-                f"Invalid max_frame_size; expected >0 but got {self.max_frame_size}"
+                "Invalid max_frame_size; expected positive 32-bit integer but got "
+                f"{self.max_frame_size}"
             )
-        if self.latency_ping_interval_ms <= 0:
+        if (
+            isinstance(self.latency_ping_interval_ms, bool)
+            or not isinstance(self.latency_ping_interval_ms, int)
+            or not 0 < self.latency_ping_interval_ms <= 0x7FFFFFFF
+        ):
             raise ValueError(
-                "Invalid latency_ping_interval_ms; expected >0 but got "
-                f"{self.latency_ping_interval_ms}"
+                "Invalid latency_ping_interval_ms; expected positive 32-bit integer "
+                f"but got {self.latency_ping_interval_ms}"
             )
         if isinstance(self.receive_buffer_capacity, bool) or not isinstance(self.receive_buffer_capacity, int) or not 0 < self.receive_buffer_capacity <= 0x7FFFFFFF:
             raise ValueError("receive_buffer_capacity must be a positive 32-bit integer")
@@ -76,18 +88,22 @@ class WsConnectionConfig(Struct):
     
     @classmethod
     def default(
-        cls, 
-        wss_url: str, 
-        conn_id: Optional[int]=None, 
-        on_connect: Optional[list[bytes]]=None, 
-        auto_reconnect: Optional[bool]=None,
-        max_frame_size: Optional[int]=None,
-        latency_ping_interval_ms: Optional[int]=None,
+        cls,
+        wss_url: str,
+        conn_id: Optional[int] = None,
+        on_connect: Optional[list[bytes]] = None,
+        auto_reconnect: Optional[bool] = None,
+        max_frame_size=None,
+        latency_ping_interval_ms=None,
         receive_buffer_capacity=None,
         receive_buffer_max_bytes=None,
     ) -> WsConnectionConfig:
         return WsConnectionConfig(
-            conn_id=conn_id if conn_id is not None else (time_ns() + os.getpid() + random.randint(1, 10000)),
+            conn_id=(
+                conn_id
+                if conn_id is not None
+                else (((os.getpid() & 0xFFFF) << 44) + next(_CONN_ID_COUNTER))
+            ),
             wss_url=wss_url,
             on_connect=on_connect if on_connect is not None else [],
             auto_reconnect=auto_reconnect if auto_reconnect is not None else True,
@@ -145,7 +161,13 @@ cdef class _ReceiveBuffer(BytesRingBuffer):
         if self._max_bytes and transport is not None:
             self._read_transports.append(transport)
             if self._paused:
-                transport.pause_reading()
+                try:
+                    transport.pause_reading()
+                except Exception:
+                    _logger.warning(
+                        "Failed to pause newly registered WebSocket transport",
+                        exc_info=True,
+                    )
 
     cdef void _unregister(self, object transport) except *:
         if transport is not None and transport in self._read_transports:
@@ -165,16 +187,28 @@ cdef class _ReceiveBuffer(BytesRingBuffer):
             self._paused = True
             self._pause_generation += 1
             self._pause_started_time_ns = time_monotonic_ns()
-            for transport in self._read_transports:
-                transport.pause_reading()
+            for transport in tuple(self._read_transports):
+                try:
+                    transport.pause_reading()
+                except Exception:
+                    _logger.warning(
+                        "Failed to pause reading on WebSocket transport",
+                        exc_info=True,
+                    )
 
     cdef void _maybe_resume(self) except *:
         if self._paused and not self._stopped and self._size <= self._low_count and self._queued_bytes <= self._low_bytes:
             self._paused_time_ns += time_monotonic_ns() - self._pause_started_time_ns
             self._pause_started_time_ns = 0
             self._paused = False
-            for transport in self._read_transports:
-                transport.resume_reading()
+            for transport in tuple(self._read_transports):
+                try:
+                    transport.resume_reading()
+                except Exception:
+                    _logger.warning(
+                        "Failed to resume reading on WebSocket transport",
+                        exc_info=True,
+                    )
 
     cdef i64 _pause_time_ns(self):
         if self._paused:
@@ -329,6 +363,7 @@ cdef class WsConnection(WSListener):
         
         self._unfin_msg_buffer = bytearray()
         self._unfin_msg_size = 0  # Track buffer size for memory safety
+        self._in_fragment = False
 
         self._transport = None
         self._should_stop = False  # Lightweight stop signal
@@ -336,7 +371,7 @@ cdef class WsConnection(WSListener):
 
         self._latency_task = None
 
-    cpdef int get_seq_id(self):
+    cpdef i64 get_seq_id(self):
         """Return the current sequence ID.
 
         Returns:
@@ -579,6 +614,7 @@ cdef class WsConnection(WSListener):
         # Clear any incomplete message state
         self._unfin_msg_buffer.clear()
         self._unfin_msg_size = 0
+        self._in_fragment = False
         
         # Disconnect transport if available
         if self._transport is not None:
@@ -610,7 +646,10 @@ cdef class WsConnection(WSListener):
             transport: PicoWs WSTransport instance.
         """
         if self._should_stop:
-            transport.disconnect(graceful=False)
+            if transport is not None:
+                if transport.disconnected_future is not None:
+                    transport.disconnected_future.add_done_callback(_report_disconnect)
+                transport.disconnect(graceful=False)
             return
         self._seq_id = 0
         self._transport = transport
@@ -635,12 +674,17 @@ cdef class WsConnection(WSListener):
         # Clear any stale fragmented message state
         self._unfin_msg_buffer.clear()
         self._unfin_msg_size = 0
+        self._in_fragment = False
         
         self._start_latency_task()
 
         # Send on_connect payloads directly via transport (skip redundant state check)
-        for payload in self._on_connect:
-            transport.send(msg_type=WSMsgType.TEXT, message=payload)
+        try:
+            for payload in self._on_connect:
+                transport.send(msg_type=WSMsgType.TEXT, message=payload)
+        except BaseException:
+            self.close()
+            raise
 
     cpdef on_ws_frame(self, WSTransport transport, WSFrame frame):
         """Handle an incoming WebSocket frame.
@@ -704,6 +748,14 @@ cdef class WsConnection(WSListener):
             self._cancel_latency_task()
             if self._transport is not None:
                 try:
+                    if not self._transport.is_close_frame_sent:
+                        close_code = frame.get_close_code()
+                        if close_code == WSCloseCode.NO_INFO:
+                            close_code = WSCloseCode.OK
+                        self._transport.send_close(close_code)
+                except Exception:
+                    pass
+                try:
                     self._transport.disconnect(graceful=True)
                 except Exception:
                     pass
@@ -713,22 +765,50 @@ cdef class WsConnection(WSListener):
             self._transport = None
             self._unfin_msg_buffer.clear()
             self._unfin_msg_size = 0
+            self._in_fragment = False
             return
 
         if not frame_is_data:
             return
 
+        # RFC 6455 §5.4 fragmentation state machine
+        if frame_msg_type == WSMsgType.CONTINUATION:
+            if not self._in_fragment:
+                self._unfin_msg_buffer.clear()
+                self._unfin_msg_size = 0
+                self._in_fragment = False
+                self._should_stop = True
+                raise WSProtocolError(
+                    WSCloseCode.PROTOCOL_ERROR,
+                    "Unexpected CONTINUATION frame without active fragmented message",
+                )
+        elif self._in_fragment:
+            self._unfin_msg_buffer.clear()
+            self._unfin_msg_size = 0
+            self._in_fragment = False
+            self._should_stop = True
+            raise WSProtocolError(
+                WSCloseCode.PROTOCOL_ERROR,
+                "Unexpected data frame while fragmented message is in progress",
+            )
+
         frame_size = frame.payload_size
 
         # Memory safety: prevent unbounded buffer growth
         if self._unfin_msg_size + frame_size > max_frame_size:
+            total_size = self._unfin_msg_size + frame_size
             self._unfin_msg_buffer.clear()
             self._unfin_msg_size = 0
-            return
+            self._in_fragment = False
+            self._should_stop = True
+            raise WSProtocolError(
+                WSCloseCode.MESSAGE_TOO_BIG,
+                f"Reassembled message size {total_size} exceeds max_frame_size {max_frame_size}",
+            )
 
         if (
             not frame_unfinished
-            and self._unfin_msg_size == 0
+            and not self._in_fragment
         ):
             # Fast path: single complete frame — avoid picows internal copy
             frame_payload_mv = frame.get_payload_as_memoryview()
@@ -742,13 +822,16 @@ cdef class WsConnection(WSListener):
             self._unfin_msg_size += frame_size
         
         if frame_unfinished:
+            self._in_fragment = True
             return
 
-        self._buffer_message(bytes(self._unfin_msg_buffer))
-        if self._receive_buffer is not None:
-            self._receive_buffer._prepare(frame.tail_size)
+        payload = bytes(self._unfin_msg_buffer)
         self._unfin_msg_buffer.clear()
         self._unfin_msg_size = 0
+        self._in_fragment = False
+        self._buffer_message(payload)
+        if self._receive_buffer is not None:
+            self._receive_buffer._prepare(frame.tail_size)
 
     cdef void _buffer_message(self, bytes payload) except *:
         cdef object dropped = 0
@@ -792,6 +875,7 @@ cdef class WsConnection(WSListener):
         # Clear any incomplete message state
         self._unfin_msg_buffer.clear()
         self._unfin_msg_size = 0
+        self._in_fragment = False
 
     # ---------- Connection Management ---------- #
 
@@ -803,10 +887,15 @@ cdef class WsConnection(WSListener):
     ) -> Self:
         """Opens a Websocket connection to the specified URL."""
         listeners = []
+        aborted = False
+
         def listener_factory():
             listener = cls(ringbuffer, config)
             listeners.append(listener)
+            if aborted:
+                listener.close()
             return listener
+
         try:
             wst, wsl = await ws_connect(
                 ws_listener_factory=listener_factory,
@@ -822,6 +911,7 @@ cdef class WsConnection(WSListener):
                 raise RuntimeError("WebSocket disconnected during connection establishment")
             return wsl
         except BaseException:
+            aborted = True
             for listener in listeners:
                 listener.close()
             raise
@@ -831,7 +921,7 @@ cdef class WsConnection(WSListener):
         cls,
         ringbuffer: BytesRingBuffer,
         config: WsConnectionConfig,
-    ) -> AsyncIterable[Self]:
+    ) -> AsyncGenerator[Self, None]:
         """Yield live connections, retrying failures with 1–30 second backoff.
 
         Closing the generator closes its current connection. With reconnect

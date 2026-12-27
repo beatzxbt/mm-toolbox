@@ -112,23 +112,19 @@ jobs:
         version: "latest"
         enable-cache: true
 
-    - name: Install cibuildwheel
-      run: |
-        uv tool install 'cibuildwheel>=4.3.4,<5'
-
     - name: Print Linux wheel targets
       if: runner.os == 'Linux'
       run: |
-        uv tool run cibuildwheel --platform linux --print-build-identifiers
+        uv tool run --from 'cibuildwheel>=4.3.4,<5' cibuildwheel --platform linux --print-build-identifiers
 
     - name: Print macOS wheel targets
       if: runner.os == 'macOS'
       run: |
-        uv tool run cibuildwheel --platform macos --print-build-identifiers
+        uv tool run --from 'cibuildwheel>=4.3.4,<5' cibuildwheel --platform macos --print-build-identifiers
 
     - name: Build wheels
       run: |
-        uv tool run cibuildwheel --output-dir wheelhouse
+        uv tool run --from 'cibuildwheel>=4.3.4,<5' cibuildwheel --output-dir wheelhouse
 
     - name: Upload wheel artifacts
       uses: actions/upload-artifact@v4
@@ -141,6 +137,8 @@ jobs:
     needs: validate
     name: Build sdist
     runs-on: ubuntu-latest
+    env:
+      UV_NO_SYNC: "1"
 
     steps:
     - name: Checkout code
@@ -156,7 +154,7 @@ jobs:
 
     - name: Install build dependencies
       run: |
-        uv sync --group build --no-install-project
+        uv sync --locked --group build --no-install-project
 
     - name: Build sdist
       run: |
@@ -214,7 +212,7 @@ jobs:
       env:
         RELEASE_VERSION: ${{ github.ref_name }}
       run: |
-        python scripts/validate_release_artifacts.py --version "${RELEASE_VERSION#v}"
+        python scripts/validate_release_artifacts.py --version "${RELEASE_VERSION#v}" --require-matrix
     
     - name: Publish to TestPyPI
       uses: pypa/gh-action-pypi-publish@release/v1
@@ -263,9 +261,7 @@ jobs:
       env:
         RELEASE_VERSION: ${{ github.ref_name }}
       run: |
-        python scripts/validate_release_artifacts.py --version "${RELEASE_VERSION#v}"
+        python scripts/validate_release_artifacts.py --version "${RELEASE_VERSION#v}" --require-matrix
     
     - name: Publish to PyPI
       uses: pypa/gh-action-pypi-publish@release/v1
-      with:
-        skip-existing: true

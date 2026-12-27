@@ -8,6 +8,8 @@ by ``update()``, and the fast-mode memory trade-off.
 
 from __future__ import annotations
 
+import tracemalloc
+
 import numpy as np
 import pytest
 
@@ -39,6 +41,24 @@ class TestTemaConstructorValidation:
         """Non-finite decay configuration is rejected before the first update."""
         with pytest.raises(ValueError, match="finite"):
             TimeExponentialMovingAverage(window=2, half_life_s=half_life_s)
+
+    @pytest.mark.parametrize("half_life_s", [1e-309, 5e-324])
+    def test_tiny_half_life_rejected_before_ringbuffer_allocation(
+        self, half_life_s: float
+    ):
+        """Subnormal/underflowing half-lives raise before allocating output history."""
+        was_tracing = tracemalloc.is_tracing()
+        if not was_tracing:
+            tracemalloc.start()
+        try:
+            before = tracemalloc.get_traced_memory()[1]
+            with pytest.raises(ValueError, match="too small"):
+                TimeExponentialMovingAverage(window=2**24, half_life_s=half_life_s)
+            # Peak memory growth must stay tiny (no 128 MiB ringbuffer allocated).
+            assert tracemalloc.get_traced_memory()[1] - before < 1024 * 1024
+        finally:
+            if not was_tracing:
+                tracemalloc.stop()
 
 
 class TestTemaInitialize:
@@ -89,7 +109,15 @@ class TestTemaInitialize:
         result = tema.initialize(np.array([100.0, 0.0], dtype=np.float64))
 
         assert last_time_ns(tema) > 1
-        assert result == pytest.approx(100.0, abs=0.1)
+        assert result == 100.0
+
+    def test_initialize_caps_history_pushes_to_ringbuffer_capacity(self):
+        """Warmup arrays much larger than capacity only retain capacity elements."""
+        tema = TimeExponentialMovingAverage(window=4, half_life_s=1.0)
+        values = np.arange(10_000, dtype=np.float64)
+        assert tema.initialize(values) == 0.0
+        assert len(tema) == 4
+        np.testing.assert_array_equal(tema.get_values(), [0.0, 0.0, 0.0, 0.0])
 
 
 class TestTemaNext:
@@ -158,15 +186,78 @@ class TestTemaUpdate:
         assert last_time_ns(tema) == 1_500_000_000
 
     def test_update_pushes_to_ringbuffer(self):
-        """Given ``update()``, the new value appears in history."""
+        """Given controlled ``update_at()``, the exact computed value appears in history."""
         tema = TimeExponentialMovingAverage(window=4, half_life_s=1.0)
         tema.initialize(np.array([1.0, 1.0], dtype=np.float64))
+        set_time_ns(tema, 1_000_000_000)
         prev_len = len(tema)
 
-        tema.update(2.0)
+        result = update_at(tema, 2.0, 2_000_000_000)
 
+        assert result == pytest.approx(1.5, abs=1e-12)
         assert len(tema) == prev_len + 1
-        assert tema.get_values()[-1] == pytest.approx(tema.get_value(), abs=1e-9)
+        assert tema.get_values()[-1] == result
+
+    def test_half_life_exact_power_of_two_identities(self):
+        """Independent half-life identities: after k half-lives, residual weight is 2^-k."""
+        half_life_s = 0.5
+        half_life_ns = int(half_life_s * 1_000_000_000)
+
+        # Single jump of k half-lives from 0.0 toward 1.0 yields 1 - 2^-k.
+        for k in (1, 2, 3, 4, 8):
+            tema = TimeExponentialMovingAverage(window=2, half_life_s=half_life_s)
+            tema.initialize(np.array([0.0], dtype=np.float64))
+            set_time_ns(tema, 1_000_000_000)
+            expected = 1.0 - (2.0**-k)
+            assert next_at(
+                tema, 1.0, 1_000_000_000 + k * half_life_ns
+            ) == pytest.approx(expected, abs=1e-12)
+            assert update_at(
+                tema, 1.0, 1_000_000_000 + k * half_life_ns
+            ) == pytest.approx(expected, abs=1e-12)
+
+        # Repeated 1-half-life steps from 1.0 toward 0.0 yield 2^-k sequentially.
+        decay = TimeExponentialMovingAverage(window=8, half_life_s=half_life_s)
+        decay.initialize(np.array([1.0], dtype=np.float64))
+        ts = 1_000_000_000
+        set_time_ns(decay, ts)
+        for k in range(1, 7):
+            ts += half_life_ns
+            assert update_at(decay, 0.0, ts) == pytest.approx(2.0**-k, abs=1e-12)
+
+    def test_zero_and_backward_dt_preserve_value_and_never_rewind_clock(self):
+        """``dt == 0`` and ``dt < 0`` apply zero weight and never rewind ``_time_ns``."""
+        tema = TimeExponentialMovingAverage(window=4, half_life_s=1.0)
+        tema.initialize(np.array([10.0], dtype=np.float64))
+        set_time_ns(tema, 5_000_000_000)
+
+        # dt == 0
+        assert next_at(tema, 999.0, 5_000_000_000) == 10.0
+        assert update_at(tema, 999.0, 5_000_000_000) == 10.0
+        assert last_time_ns(tema) == 5_000_000_000
+
+        # dt < 0 (backward timestamp)
+        assert next_at(tema, 999.0, 1_000_000_000) == 10.0
+        assert update_at(tema, 999.0, 1_000_000_000) == 10.0
+        # Clock MUST NOT rewind to 1_000_000_000.
+        assert last_time_ns(tema) == 5_000_000_000
+
+        # Subsequent forward update 1 half-life past 5s (at 6s) decays by exactly 0.5, not 5 half-lives!
+        assert update_at(tema, 20.0, 6_000_000_000) == pytest.approx(15.0, abs=1e-12)
+        assert last_time_ns(tema) == 6_000_000_000
+
+    def test_int64_timestamp_difference_overflow_is_safe(self):
+        """Elapsed time exceeding ``INT64_MAX`` uses unsigned subtraction without signed overflow UB."""
+        tema = TimeExponentialMovingAverage(window=2, half_life_s=1.0)
+        tema.initialize(np.array([0.0], dtype=np.float64))
+        start_ns = -(1 << 62)
+        end_ns = (1 << 62) + 1000
+        set_time_ns(tema, start_ns)
+
+        # True elapsed time is (2**63 + 1000) ns >> half-life, so alpha saturates to 1.0.
+        assert next_at(tema, 42.0, end_ns) == pytest.approx(42.0, abs=1e-12)
+        assert update_at(tema, 42.0, end_ns) == pytest.approx(42.0, abs=1e-12)
+        assert last_time_ns(tema) == end_ns
 
     def test_update_before_warm_sets_value(self):
         """Given a cold MA, the first ``update()`` warms it with the input value."""
@@ -232,8 +323,8 @@ class TestTemaFastVsNormalMode:
         fast_result = update_at(tema_fast, 10.0, 2_000_000_000)
         norm_result = update_at(tema_norm, 10.0, 2_000_000_000)
 
-        assert fast_result == pytest.approx(norm_result, abs=1e-5)
-        assert tema_fast.get_value() == pytest.approx(tema_norm.get_value(), abs=1e-5)
+        assert fast_result == norm_result
+        assert tema_fast.get_value() == tema_norm.get_value()
 
 
 if __name__ == "__main__":

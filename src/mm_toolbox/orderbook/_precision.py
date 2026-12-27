@@ -6,6 +6,8 @@ from math import floor, isfinite, log10
 
 def reciprocal(quantum: float) -> float:
     """Cache a canonical decimal scale without reciprocal division drift."""
+    if not isfinite(quantum) or quantum <= 0.0:
+        raise ValueError(f"Invalid quantum; expected finite >0 but got {quantum}")
     exponent = round(log10(quantum))
     if quantum == float(f"1e{exponent}"):
         return float(f"1e{-exponent}")
@@ -43,6 +45,8 @@ def required_lots(
     """Ceil an execution request to lots for an exact depth sufficiency check."""
     if not isfinite(size):
         raise ValueError("Invalid size; expected a finite value")
+    if price_ticks <= 0:
+        raise ValueError("Cannot convert quote size with zero anchor price")
     numerator, denominator = Decimal(str(size)).as_integer_ratio()
     lot_numerator, lot_denominator = Decimal(str(lot_size)).as_integer_ratio()
     numerator *= lot_denominator

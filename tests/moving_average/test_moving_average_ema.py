@@ -11,17 +11,32 @@ import pytest
 from mm_toolbox.moving_average import ExponentialMovingAverage
 
 
+def _closed_form_ema(samples: list[float] | np.ndarray, alpha: float) -> float:
+    """Independent closed-form EMA: (1-a)^t * x_0 + sum_{k=1..t} a*(1-a)^(t-k) * x_k."""
+    n = len(samples)
+    decay = 1.0 - alpha
+    total = (decay ** (n - 1)) * float(samples[0])
+    for k in range(1, n):
+        total += alpha * (decay ** (n - 1 - k)) * float(samples[k])
+    return total
+
+
 class TestEmaInitialize:
     """Layer 1 — EMA initialisation and warm-up behaviour."""
 
     def test_initialize_warms_correctly(self):
-        """Given a full window of values, ``initialize()`` warms the EMA so ``next()`` succeeds."""
+        """Given a full window of values, ``initialize()`` and ``next()`` match closed-form EMA."""
         window = 5
+        alpha = 2.0 / (window + 1)
         values = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
         ma = ExponentialMovingAverage(window=window)
         result = ma.initialize(values)
-        _ = ma.next(6.0)
-        assert result == pytest.approx(ma.get_value(), abs=1e-12)
+        expected_init = _closed_form_ema(values, alpha)
+        expected_next = _closed_form_ema([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], alpha)
+        assert result == pytest.approx(expected_init, abs=1e-12)
+        assert ma.get_value() == pytest.approx(expected_init, abs=1e-12)
+        assert ma.next(6.0) == pytest.approx(expected_next, abs=1e-12)
+        assert ma.get_value() == pytest.approx(expected_init, abs=1e-12)
 
     def test_initialize_computes_correctly(self):
         """Given a 3-value sequence, the EMA equals the recurrence over all inputs."""
@@ -48,11 +63,13 @@ class TestEmaColdStart:
 
     def test_can_operate_without_initialize(self):
         """Given no warm-up, ``next()`` predicts the first value without warming state."""
-        ma = ExponentialMovingAverage(window=5)
+        ma = ExponentialMovingAverage(window=5)  # alpha = 2/6 = 1/3
         assert ma.next(10.0) == pytest.approx(10.0, abs=1e-12)
         result = ma.update(10.0)
         assert result == pytest.approx(10.0, abs=1e-12)
-        assert ma.next(20.0) != pytest.approx(0.0, abs=1e-12)
+        expected_second = _closed_form_ema([10.0, 20.0], 2.0 / 6.0)
+        assert ma.next(20.0) == pytest.approx(expected_second, abs=1e-12)
+        assert ma.update(20.0) == pytest.approx(expected_second, abs=1e-12)
 
     def test_first_update_sets_value(self):
         """Given the first ``update()``, the EMA becomes exactly the input value."""
@@ -119,15 +136,15 @@ class TestEmaNext:
     """Layer 2 — ``next()`` projection without state mutation."""
 
     def test_next_returns_correct_value(self):
-        """Given a warm EMA, ``next()`` returns the exact value that ``update()`` would produce."""
+        """Given a warm EMA, ``next()`` matches the independent closed-form EMA and subsequent ``update()``."""
         window = 5
+        alpha = 2.0 / (window + 1)
         ma = ExponentialMovingAverage(window=window)
         ma.initialize(np.array([10.0, 20.0, 30.0]))
-        current = ma.get_value()
+        expected = _closed_form_ema([10.0, 20.0, 30.0, 40.0], alpha)
         result = ma.next(40.0)
-        alpha = 2.0 / (window + 1)
-        expected = alpha * 40.0 + (1 - alpha) * current
         assert result == pytest.approx(expected, abs=1e-12)
+        assert ma.update(40.0) == pytest.approx(result, abs=1e-12)
 
     def test_next_does_not_mutate_state(self):
         """Given ``next()``, internal value and history length remain unchanged."""
@@ -144,31 +161,32 @@ class TestEmaFormula:
     """Layer 2 — EMA recurrence formula correctness."""
 
     def test_ema_recurrence_formula(self):
-        """Given sequential updates, each result matches ``alpha*x + (1-alpha)*prev``."""
+        """Given sequential updates, each result matches the independent closed-form formula."""
         window = 5
         alpha = 2.0 / (window + 1)
         ma = ExponentialMovingAverage(window=window)
-        ma.initialize(np.array([100.0]))
+        history = [100.0]
+        ma.initialize(np.array(history))
         for new_val in [110.0, 105.0, 115.0, 120.0]:
-            prev_ema = ma.get_value()
+            history.append(new_val)
+            expected = _closed_form_ema(history, alpha)
+            assert ma.next(new_val) == pytest.approx(expected, abs=1e-12)
             result = ma.update(new_val)
-            expected = alpha * new_val + (1 - alpha) * prev_ema
             assert result == pytest.approx(expected, abs=1e-12)
 
     def test_ema_against_naive_computation(self):
-        """Given 50 random values, the EMA aligns with a hand-rolled recurrence."""
+        """Given 50 random values, the EMA aligns with an independent closed-form computation."""
         window = 10
-        np.random.seed(42)
-        values = np.random.randn(50)
+        rng = np.random.default_rng(42)
+        values = rng.standard_normal(50)
         ma = ExponentialMovingAverage(window=window)
-        ema = values[0]
-        ma.update(values[0])
-        assert ma.get_value() == pytest.approx(ema, abs=1e-12)
         alpha = 2.0 / (window + 1)
-        for v in values[1:]:
-            ema = alpha * v + (1 - alpha) * ema
-            result = ma.update(v)
-            assert result == pytest.approx(ema, abs=1e-10)
+        ma.update(float(values[0]))
+        assert ma.get_value() == pytest.approx(float(values[0]), abs=1e-12)
+        for idx in range(1, len(values)):
+            expected = _closed_form_ema(values[: idx + 1], alpha)
+            result = ma.update(float(values[idx]))
+            assert result == pytest.approx(expected, abs=1e-11)
 
     def test_ema_with_high_alpha(self):
         """Given ``alpha=0.9``, the EMA converges to recent values within two steps."""
@@ -194,13 +212,18 @@ class TestEmaHistoricalValues:
 
     def test_get_values_after_updates(self):
         """Given updates after initialisation, ``get_values()`` contains all computed EMAs."""
+        alpha = 2.0 / (5 + 1)
         ma = ExponentialMovingAverage(window=5)
-        ma.initialize(np.array([1.0, 2.0, 3.0]))
-        ma.update(4.0)
-        ma.update(5.0)
+        samples = [1.0, 2.0, 3.0, 4.0, 5.0]
+        ma.initialize(np.array(samples[:3]))
+        ma.update(samples[3])
+        ma.update(samples[4])
         values = ma.get_values()
-        assert len(values) == 5
-        assert values[-1] == pytest.approx(ma.get_value(), abs=1e-12)
+        expected = np.array(
+            [_closed_form_ema(samples[: k + 1], alpha) for k in range(len(samples))],
+            dtype=np.float64,
+        )
+        np.testing.assert_allclose(values, expected, rtol=1e-12, atol=1e-12)
 
     def test_len_tracks_stored_values(self):
         """History includes the cold seed and every subsequent update."""

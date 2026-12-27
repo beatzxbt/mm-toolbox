@@ -58,3 +58,4 @@ def test_native_shm_interleavings_and_overflow(native_shm_executable):
     )
     assert "deterministic interleavings" in result.stdout
     assert "concurrency passed" in result.stdout
+    assert "never-empty overwrite invariants passed" in result.stdout

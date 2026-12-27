@@ -4,8 +4,7 @@ import sys
 
 import numpy as np
 from Cython.Build import cythonize
-from setuptools import Extension, find_packages, setup
-from setuptools.command.build_ext import build_ext as _build_ext
+from setuptools import Extension, setup
 
 """
 # Usage instructions
@@ -411,28 +410,6 @@ module_list.extend(get_misc_extensions())
 module_list.extend(get_rate_limiter_extensions())
 
 
-class build_ext(_build_ext):
-    """Custom build_ext to remove generated .c files after build."""
-
-    def run(self):
-        """Run the build_ext command and clean up generated C files."""
-        super().run()
-        # Skip cleanup when building with coverage tracing so that
-        # Cython.Coverage can read line-mapping metadata from .c files.
-        if CYTHON_TRACE:
-            return
-        # Remove all generated .c files from cythonized .pyx sources
-        for ext in self.extensions:
-            for src in ext.sources:
-                if src.endswith(".pyx"):
-                    c_file = src.replace(".pyx", ".c")
-                    if os.path.exists(c_file):
-                        try:
-                            os.remove(c_file)
-                        except Exception:
-                            pass
-
-
 cythonize_kwargs = dict(
     module_list=module_list,
     compiler_directives=COMPILER_DIRECTIVES,
@@ -449,15 +426,13 @@ if not CYTHON_TRACE:
     cythonize_kwargs["build_dir"] = get_build_dir()
 
 setup(
-    cmdclass={"build_ext": build_ext},
-    name="mm_toolbox",
-    packages=find_packages(where="src"),
-    package_dir={"": "src"},
     package_data={
         "mm_toolbox": [
             "py.typed",
             "**/*.pxd",
             "**/*.pyi",
+            "**/*.c",
+            "**/*.h",
         ]
     },
     ext_modules=cythonize(**cythonize_kwargs),

@@ -17,6 +17,7 @@ import asyncio
 import math
 import signal
 import sys
+from pathlib import Path
 from typing import Any
 
 import msgspec
@@ -32,18 +33,17 @@ from mm_toolbox.candles import (
 )
 from mm_toolbox.websocket import WsConnectionConfig, WsPool, WsPoolConfig
 
-if __package__:
-    from ._stream_guard import (
+try:
+    from examples._stream_guard import (
         FeedSubscription,
         assert_no_receive_loss,
-        feed_messages,
         run_feeds,
     )
-else:
-    from _stream_guard import (
+except ModuleNotFoundError:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from examples._stream_guard import (
         FeedSubscription,
         assert_no_receive_loss,
-        feed_messages,
         run_feeds,
     )
 
@@ -186,25 +186,6 @@ class CandleAggregator:
             )
 
         print(f"{'=' * 80}\n")
-
-
-async def _consume_trades(
-    pool: WsPool,
-    aggregator: CandleAggregator,
-    shutdown_event: asyncio.Event,
-) -> None:
-    """Consume trade messages from the WebSocket pool.
-
-    Args:
-        pool: The WsPool connected to Binance.
-        aggregator: The candle aggregator to feed trades into.
-        shutdown_event: Event to signal graceful shutdown.
-    """
-    decoder = msgspec.json.Decoder(type=BinanceTradeMsg)
-    async for msg in feed_messages(pool, "trades", connections=2):
-        if shutdown_event.is_set():
-            break
-        _process_trade_message(msg, aggregator, decoder)
 
 
 def _process_trade_message(

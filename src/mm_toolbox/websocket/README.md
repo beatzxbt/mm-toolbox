@@ -104,12 +104,16 @@ asyncio.run(main())
 
 ### Connection pool
 
+`WsPool` is async-iterator-driven (`async for msg in pool:`). It accepts an
+optional `on_message` argument for API compatibility (validated on construction),
+but does not invoke `on_message` automatically.
+
 ```python
 import asyncio
 import msgspec
 from mm_toolbox.websocket import WsPool, WsConnectionConfig, WsPoolConfig
 
-def on_message(msg: bytes) -> None:
+def handle_message(msg: bytes) -> None:
     print(msgspec.json.decode(msg))
 
 async def main() -> None:
@@ -117,11 +121,11 @@ async def main() -> None:
         wss_url="wss://fstream.binance.com/ws/btcusdt@bookTicker"
     )
     pool_config = WsPoolConfig.default()
-    pool = await WsPool.new(config, on_message=on_message, pool_config=pool_config)
+    pool = await WsPool.new(config, pool_config=pool_config)
 
     async with pool:
         async for msg in pool:
-            on_message(msg)
+            handle_message(msg)
 
 asyncio.run(main())
 ```
@@ -137,7 +141,10 @@ asyncio.run(main())
 ## Behavior notes
 
 - `wss_url` must start with `ws://` or `wss://`.
-- Callbacks must accept a single `bytes` argument and annotate it as `bytes`.
+- Callbacks must be synchronous callables accepting a single positional `bytes`
+  argument annotated as `bytes` (async functions and keyword-only signatures are
+  rejected). `WsSingle.start()` dispatches messages to `on_message`; `WsPool` is
+  async-iterator-driven and validates `on_message` for API compatibility only.
 - Complete TEXT and BINARY messages are inserted into the ring buffer.
 - Pool startup is all-or-nothing: every configured socket must be live before
   entry succeeds. A failed open cancels pending opens, closes successful opens,

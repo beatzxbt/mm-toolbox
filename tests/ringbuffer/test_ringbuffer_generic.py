@@ -6,7 +6,9 @@ data types, performance options, and timestamp tracking.
 """
 
 import asyncio
+import gc
 import time
+import weakref
 
 import pytest
 
@@ -127,20 +129,17 @@ class TestGenericRingBufferEdgeCases:
     """Layer 2: Test edge cases and error conditions."""
 
     def test_empty_buffer_operations(self):
-        """Given empty buffer, When consume called, Then raises error."""
+        """Given empty buffer, When consume/peek called, Then raises IndexError."""
         rb = GenericRingBuffer(5)
 
-        # These should raise errors on empty buffer
-        with pytest.raises((IndexError, ValueError)):
+        with pytest.raises(IndexError):
             rb.consume()
-
-        # peekleft and peekright may return None or raise errors on empty buffer
-        try:
-            result = rb.peekleft()
-            # If it doesn't raise, it should return None or similar
-            assert result is None or result == 0
-        except (IndexError, ValueError):
-            pass  # This is also acceptable behavior
+        with pytest.raises(IndexError):
+            rb.consume_all()
+        with pytest.raises(IndexError):
+            rb.peekleft()
+        with pytest.raises(IndexError):
+            rb.peekright()
 
     def test_single_element_buffer(self):
         """Given capacity=1, When operations performed, Then works correctly."""
@@ -491,3 +490,78 @@ class TestGenericRingBufferIndexing:
         rb.insert("item")
         with pytest.raises(TypeError):
             _ = rb[index]
+
+
+class TestGenericRingBufferRegressions:
+    """Regression tests for concurrency, GC release, timestamps, and contains()."""
+
+    @pytest.mark.asyncio
+    async def test_multi_waiter_aconsume_no_index_error(self) -> None:
+        """Multiple concurrent aconsume() waiters never crash with IndexError."""
+        rb: GenericRingBuffer[str] = GenericRingBuffer(4, disable_async=False)
+        waiters = [asyncio.create_task(rb.aconsume()) for _ in range(3)]
+        await asyncio.sleep(0.01)
+
+        rb.insert("first")
+        await asyncio.sleep(0.01)
+        rb.insert("second")
+        await asyncio.sleep(0.01)
+        rb.insert("third")
+
+        results = await asyncio.wait_for(asyncio.gather(*waiters), timeout=2.0)
+        assert sorted(results) == ["first", "second", "third"]
+        assert rb.is_empty()
+
+    def test_consume_all_updates_latest_consume_time_ns(self) -> None:
+        """consume_all() updates latest_consume_time_ns."""
+        rb: GenericRingBuffer[str] = GenericRingBuffer(4)
+        rb.insert_batch(["a", "b"])
+        assert rb.latest_consume_time_ns == 0
+        assert rb.consume_all() == ["a", "b"]
+        assert rb.latest_consume_time_ns > 0
+        assert rb.latest_consume_time_ns >= rb.latest_insert_time_ns
+
+    def test_contains_continues_past_eq_error(self) -> None:
+        """An incomparable newer element does not hide a matching older element."""
+
+        class RaisingEq:
+            def __eq__(self, other: object) -> bool:
+                raise RuntimeError("comparison exploded")
+
+        rb: GenericRingBuffer[object] = GenericRingBuffer(4)
+        rb.insert("needle")
+        rb.insert(RaisingEq())
+        assert rb.contains("needle")
+        assert "needle" in rb
+        assert not rb.contains("absent")
+
+    def test_gc_releases_consumed_and_cleared_objects(self) -> None:
+        """Consumed and cleared slots drop object references immediately."""
+
+        class Tracked:
+            pass
+
+        rb: GenericRingBuffer[object] = GenericRingBuffer(4)
+        obj1 = Tracked()
+        obj2 = Tracked()
+        obj3 = Tracked()
+        ref1 = weakref.ref(obj1)
+        ref2 = weakref.ref(obj2)
+        ref3 = weakref.ref(obj3)
+
+        rb.insert(obj1)
+        rb.insert(obj2)
+        rb.insert(obj3)
+        del obj1, obj2, obj3
+
+        popped = rb.consume()
+        del popped
+        gc.collect()
+        assert ref1() is None
+        assert ref2() is not None
+        assert ref3() is not None
+
+        rb.clear()
+        gc.collect()
+        assert ref2() is None
+        assert ref3() is None

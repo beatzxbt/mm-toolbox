@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [ main, develop, 'v[0-9]+.[0-9]+*' ]
+    branches: [ master, main, develop, 'v[0-9]+.[0-9]+*' ]
   pull_request:
-    branches: [ main, develop, 'v[0-9]+.[0-9]+*' ]
+    branches: [ master, main, develop, 'v[0-9]+.[0-9]+*' ]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -19,7 +19,9 @@ jobs:
     name: Build wheel
     runs-on: ubuntu-latest
     needs: test
-    
+    env:
+      UV_NO_SYNC: "1"
+
     steps:
     - name: Checkout code
       uses: actions/checkout@v4
@@ -32,7 +34,7 @@ jobs:
 
     - name: Install build dependencies
       run: |
-        uv sync --group build --no-install-project
+        uv sync --locked --group build --no-install-project
 
     - name: Build wheel
       run: |
@@ -90,17 +92,13 @@ jobs:
         version: "latest"
         enable-cache: true
 
-    - name: Install cibuildwheel
-      run: |
-        uv tool install 'cibuildwheel>=4.3.4,<5'
-
     - name: Print wheel targets
       run: |
-        uv tool run cibuildwheel --print-build-identifiers
+        uv tool run --from 'cibuildwheel>=4.3.4,<5' cibuildwheel --print-build-identifiers
 
     - name: Build wheels
       run: |
-        uv tool run cibuildwheel --output-dir wheelhouse
+        uv tool run --from 'cibuildwheel>=4.3.4,<5' cibuildwheel --output-dir wheelhouse
 
     - name: Upload wheels as artifacts
       uses: actions/upload-artifact@v4

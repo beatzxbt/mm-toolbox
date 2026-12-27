@@ -111,7 +111,7 @@ search position while the consumer round-robins across all sub-rings for fairnes
 - Multi-producer/single-consumer via sharded sub-rings.
 - Length-prefixed messages with power-of-two capacity per sub-ring.
 - Blocking consumer loops with spin/yield semantics.
-- Producer supports `insert`, `insert_char`, and `insert_batch`.
+- Producer supports `insert` and `insert_batch`.
 
 ## Quick start
 
@@ -131,6 +131,7 @@ all_items = rb.consume_all() # [b"beta"]
 ### NumericRingBuffer
 
 ```python
+import numpy as np
 from mm_toolbox.ringbuffer import NumericRingBuffer
 
 rb = NumericRingBuffer(max_capacity=8, dtype=np.float64)
@@ -146,6 +147,7 @@ The module exports protocol types for type-checked abstractions:
 - `RingBufferProtocol` – common interface for all ring buffers.
 - `AsyncRingBufferProtocol` – async-capable ring buffer interface.
 - `RingBufferConsumerProtocol` – consumer-side operations.
+- `AsyncRingBufferConsumerProtocol` – async-capable consumer-side operations.
 - `RingBufferProducerProtocol` – producer-side operations.
 - `SupportsAsyncConsume` – trait for async consumption.
 

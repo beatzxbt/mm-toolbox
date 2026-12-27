@@ -6,7 +6,7 @@ rather than a fixed window size.
 
 cimport numpy as cnp
 from libc.math cimport expm1, isfinite, log
-from libc.stdint cimport int64_t as i64
+from libc.stdint cimport int64_t as i64, uint64_t as u64
 
 from mm_toolbox.time.time cimport time_monotonic_ns
 
@@ -34,24 +34,26 @@ cdef class TimeExponentialMovingAverage(MovingAverage):
         Raises:
             ValueError: If half_life_s is not positive.
         """
-        super().__init__(
-            window=window, 
-            is_fast=is_fast,
-        )
-
         if not isfinite(half_life_s) or half_life_s <= 0.0:
             raise ValueError("Half life must be positive and finite.")
 
-        self._lam = log(2.0) / half_life_s
-        if not isfinite(self._lam):
+        cdef double lam = log(2.0) / half_life_s
+        if not isfinite(lam):
             raise ValueError("Half life is too small to represent safely.")
+
+        super().__init__(
+            window=window,
+            is_fast=is_fast,
+        )
+
+        self._lam = lam
         self._time_ns = time_monotonic_ns()
 
     cdef inline double _alpha_at(self, i64 time_now_ns) noexcept:
         """Calculate smoothing weight for a monotonic timestamp."""
-        cdef i64 elapsed_ns = time_now_ns - self._time_ns
-        if elapsed_ns <= 0:
+        if time_now_ns <= self._time_ns:
             return 0.0
+        cdef u64 elapsed_ns = <u64>time_now_ns - <u64>self._time_ns
         return -expm1(-self._lam * (<double>elapsed_ns * 1e-9))
 
     cdef double _next_at(self, double new_val, i64 time_now_ns):
@@ -74,7 +76,8 @@ cdef class TimeExponentialMovingAverage(MovingAverage):
             return self._value
 
         alpha = self._alpha_at(time_now_ns)
-        self._time_ns = time_now_ns
+        if time_now_ns > self._time_ns:
+            self._time_ns = time_now_ns
         self._value = alpha * new_val + (1.0 - alpha) * self._value
         self.push_to_ringbuffer()
         return self._value
@@ -98,6 +101,7 @@ cdef class TimeExponentialMovingAverage(MovingAverage):
         cdef:
             const double[:] values_view = self.validate_values(values)
             Py_ssize_t i, n = values_view.shape[0]
+            Py_ssize_t push_count
 
         self._time_ns = time_monotonic_ns()
         self.reset_history()
@@ -106,7 +110,8 @@ cdef class TimeExponentialMovingAverage(MovingAverage):
 
         # Equal historical timestamps give every later sample zero weight.
         if not self._is_fast:
-            for i in range(n):
+            push_count = n if <u64>n < self._values._max_capacity else <Py_ssize_t>self._values._max_capacity
+            for i in range(push_count):
                 self.push_to_ringbuffer()
 
         return self._value

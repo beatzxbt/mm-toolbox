@@ -95,8 +95,9 @@ class RateLimiterBenchmark(BenchmarkRunner[RateLimiterBenchmarkConfig]):
 
         return RateLimiter(config)
 
-    def _run_benchmark_suite(self, _subject: None) -> None:
+    def _run_benchmark_suite(self, subject: None) -> None:
         """Run all benchmark operations."""
+        _ = subject
         self._benchmark_try_consume_allowed()
         self._benchmark_try_consume_denied()
         self._benchmark_try_consume_multiple()

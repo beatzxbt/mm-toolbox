@@ -5,6 +5,8 @@
 
 #include "orderbook_ladder.h"
 
+#include <stddef.h>
+
 static inline uint64_t physical_index(OrderbookLadderData* data, uint64_t index) {
     return (data->head + index) % data->max_levels;
 }
@@ -14,24 +16,39 @@ static inline int entry_before(uint64_t left_ticks, uint64_t right_ticks, int as
 }
 
 OrderbookEntry* c_ladder_at(OrderbookLadderData* data, uint64_t index) {
+    if (data == NULL || data->levels == NULL || data->max_levels == 0) {
+        return NULL;
+    }
     return &data->levels[physical_index(data, index)];
 }
 
 OrderbookEntry* c_ladder_top(OrderbookLadderData* data) {
+    if (data == NULL || data->num_levels == 0) {
+        return NULL;
+    }
     return c_ladder_at(data, 0);
 }
 
 OrderbookEntry* c_ladder_bottom(OrderbookLadderData* data) {
+    if (data == NULL || data->num_levels == 0) {
+        return NULL;
+    }
     return c_ladder_at(data, data->num_levels - 1);
 }
 
 void c_ladder_insert_entry(OrderbookLadderData* data, uint64_t index, const OrderbookEntry* entry) {
-    *c_ladder_at(data, index) = *entry;
+    OrderbookEntry* slot = c_ladder_at(data, index);
+    if (slot != NULL && entry != NULL) {
+        *slot = *entry;
+    }
 }
 
 void c_ladder_roll_right(OrderbookLadderData* data, uint64_t start_index) {
+    if (data == NULL || data->levels == NULL || data->max_levels == 0) {
+        return;
+    }
     uint64_t count = data->num_levels;
-    if (data->max_levels == 0 || start_index > count) {
+    if (start_index > count) {
         return;
     }
     if (count == 0) {
@@ -53,8 +70,11 @@ void c_ladder_roll_right(OrderbookLadderData* data, uint64_t start_index) {
 }
 
 void c_ladder_roll_left(OrderbookLadderData* data, uint64_t start_index) {
+    if (data == NULL || data->levels == NULL || data->max_levels == 0) {
+        return;
+    }
     uint64_t count = data->num_levels;
-    if (data->max_levels == 0 || start_index >= count) {
+    if (start_index >= count) {
         return;
     }
     if (count <= 1) {
@@ -74,6 +94,9 @@ void c_ladder_roll_left(OrderbookLadderData* data, uint64_t start_index) {
 }
 
 void c_ladder_export_levels(OrderbookLevel* out, OrderbookLadderData* data, double tick_size, double lot_size) {
+    if (out == NULL || data == NULL || data->levels == NULL || data->max_levels == 0) {
+        return;
+    }
     for (uint64_t i = 0; i < data->num_levels; i++) {
         OrderbookEntry* entry = c_ladder_at(data, i);
         out[i].price = tick_to_price(entry->ticks, tick_size);
@@ -83,6 +106,9 @@ void c_ladder_export_levels(OrderbookLevel* out, OrderbookLadderData* data, doub
 }
 
 uint64_t c_ladder_ask_lower_bound(OrderbookLadderData* data, uint64_t ticks, uint64_t start, uint64_t end) {
+    if (data == NULL || data->levels == NULL || data->max_levels == 0) {
+        return start;
+    }
     uint64_t lo = start;
     uint64_t hi = end;
     while (lo < hi) {
@@ -97,6 +123,9 @@ uint64_t c_ladder_ask_lower_bound(OrderbookLadderData* data, uint64_t ticks, uin
 }
 
 uint64_t c_ladder_bid_lower_bound(OrderbookLadderData* data, uint64_t ticks, uint64_t start, uint64_t end) {
+    if (data == NULL || data->levels == NULL || data->max_levels == 0) {
+        return start;
+    }
     uint64_t lo = start;
     uint64_t hi = end;
     while (lo < hi) {
@@ -111,10 +140,16 @@ uint64_t c_ladder_bid_lower_bound(OrderbookLadderData* data, uint64_t ticks, uin
 }
 
 uint64_t c_ladder_ask_seek_start(OrderbookLadderData* data, uint64_t ticks) {
+    if (data == NULL) {
+        return 0;
+    }
     return c_ladder_ask_lower_bound(data, ticks, 0, data->num_levels);
 }
 
 uint64_t c_ladder_bid_seek_start(OrderbookLadderData* data, uint64_t ticks) {
+    if (data == NULL) {
+        return 0;
+    }
     return c_ladder_bid_lower_bound(data, ticks, 0, data->num_levels);
 }
 
@@ -124,6 +159,9 @@ void c_ladder_apply_sorted_deltas(
     uint64_t update_count,
     OrderbookEntry* scratch
 ) {
+    if (data == NULL || data->levels == NULL || data->max_levels == 0 || scratch == NULL) {
+        return;
+    }
     /* Direct C callers receive the same last-entry-wins semantics as the core. */
     update_count = compact_entries(update_count, updates, false);
     uint64_t i = 0;

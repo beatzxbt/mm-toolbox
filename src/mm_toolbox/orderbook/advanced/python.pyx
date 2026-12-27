@@ -6,8 +6,7 @@ cimport numpy as cnp
 from cpython.ref cimport Py_INCREF
 
 from .core cimport CoreAdvancedOrderbook
-from .enum.enums cimport CyOrderbookSortedness
-from .enum.enums import PyOrderbookSortedness
+from .enum.enums cimport CyOrderbookSortedness, py_to_cy_orderbook_sortedness
 from .ladder.ladder cimport OrderbookLadderData, c_ladder_export_levels
 from .level.helpers cimport (
     convert_price_to_tick_trusted,
@@ -49,13 +48,16 @@ cdef class PyAdvancedOrderbook:
         self._entry_buffer_capacity = 0
         self._max_levels = num_levels
 
-        if delta_sortedness is None:
-            delta_sortedness = PyOrderbookSortedness.UNKNOWN
-        if snapshot_sortedness is None:
-            snapshot_sortedness = PyOrderbookSortedness.UNKNOWN
-
-        cdef CyOrderbookSortedness delta_code = <CyOrderbookSortedness><int>delta_sortedness
-        cdef CyOrderbookSortedness snap_code = <CyOrderbookSortedness><int>snapshot_sortedness
+        cdef CyOrderbookSortedness delta_code = (
+            CyOrderbookSortedness.UNKNOWN
+            if delta_sortedness is None
+            else py_to_cy_orderbook_sortedness(delta_sortedness)
+        )
+        cdef CyOrderbookSortedness snap_code = (
+            CyOrderbookSortedness.UNKNOWN
+            if snapshot_sortedness is None
+            else py_to_cy_orderbook_sortedness(snapshot_sortedness)
+        )
         self._core = CoreAdvancedOrderbook(
             tick_size,
             lot_size,
@@ -119,7 +121,8 @@ cdef class PyAdvancedOrderbook:
             <void*>levels,
         )
         Py_INCREF(self)
-        PyArray_SetBaseObject(base_array, self)
+        if PyArray_SetBaseObject(base_array, self) < 0:
+            raise RuntimeError("Failed to attach owner to exported NumPy array")
         return base_array.view(
             dtype=np.dtype(
                 [
@@ -133,23 +136,29 @@ cdef class PyAdvancedOrderbook:
 
     cdef void _ensure_entry_capacity(self, u64 required):
         cdef:
+            u64 max_entries = (<size_t>-1) // sizeof(OrderbookEntry)
             u64 new_capacity
             void* new_asks
             void* new_bids
 
         if required <= self._entry_buffer_capacity:
             return
+        if required > max_entries:
+            raise MemoryError("Requested entry buffer capacity exceeds addressable memory")
 
         new_capacity = self._entry_buffer_capacity
         while new_capacity < required:
+            if new_capacity > max_entries // 2:
+                new_capacity = required
+                break
             new_capacity *= 2
 
-        new_asks = realloc(self._ask_entry_buffer, new_capacity * sizeof(OrderbookEntry))
+        new_asks = realloc(self._ask_entry_buffer, <size_t>new_capacity * sizeof(OrderbookEntry))
         if new_asks == NULL:
             raise MemoryError("Failed to grow ask entry buffer")
         self._ask_entry_buffer = <OrderbookEntry*>new_asks
 
-        new_bids = realloc(self._bid_entry_buffer, new_capacity * sizeof(OrderbookEntry))
+        new_bids = realloc(self._bid_entry_buffer, <size_t>new_capacity * sizeof(OrderbookEntry))
         if new_bids == NULL:
             raise MemoryError("Failed to grow bid entry buffer")
         self._bid_entry_buffer = <OrderbookEntry*>new_bids
@@ -174,7 +183,19 @@ cdef class PyAdvancedOrderbook:
     cpdef void clear(self):
         self._core.clear()
 
-    cpdef void consume_snapshot(self, PyOrderbookLevels asks, PyOrderbookLevels bids):
+    cpdef void consume_snapshot(
+        self,
+        PyOrderbookLevels asks,
+        PyOrderbookLevels bids,
+    ):
+        if asks is None:
+            raise TypeError(
+                "Argument 'asks' has incorrect type (expected PyOrderbookLevels, got NoneType)"
+            )
+        if bids is None:
+            raise TypeError(
+                "Argument 'bids' has incorrect type (expected PyOrderbookLevels, got NoneType)"
+            )
         self._ensure_entry_capacity(max(asks._levels.num_levels, bids._levels.num_levels))
         self._normalize_levels_to_entries(
             asks._levels.levels,
@@ -193,7 +214,19 @@ cdef class PyAdvancedOrderbook:
             bids._levels.num_levels,
         )
 
-    cpdef void consume_deltas(self, PyOrderbookLevels asks, PyOrderbookLevels bids):
+    cpdef void consume_deltas(
+        self,
+        PyOrderbookLevels asks,
+        PyOrderbookLevels bids,
+    ):
+        if asks is None:
+            raise TypeError(
+                "Argument 'asks' has incorrect type (expected PyOrderbookLevels, got NoneType)"
+            )
+        if bids is None:
+            raise TypeError(
+                "Argument 'bids' has incorrect type (expected PyOrderbookLevels, got NoneType)"
+            )
         self._ensure_entry_capacity(max(asks._levels.num_levels, bids._levels.num_levels))
         self._normalize_levels_to_entries(
             asks._levels.levels,
@@ -212,7 +245,19 @@ cdef class PyAdvancedOrderbook:
             bids._levels.num_levels,
         )
 
-    cpdef void consume_bbo(self, PyOrderbookLevel ask, PyOrderbookLevel bid):
+    cpdef void consume_bbo(
+        self,
+        PyOrderbookLevel ask,
+        PyOrderbookLevel bid,
+    ):
+        if ask is None:
+            raise TypeError(
+                "Argument 'ask' has incorrect type (expected PyOrderbookLevel, got NoneType)"
+            )
+        if bid is None:
+            raise TypeError(
+                "Argument 'bid' has incorrect type (expected PyOrderbookLevel, got NoneType)"
+            )
         cdef:
             u64 ask_ticks
             u64 ask_lots
@@ -292,15 +337,37 @@ cdef class PyAdvancedOrderbook:
         cdef OrderbookLadderData* data = self._core.get_bids_data()
         if data.num_levels == 0:
             raise RuntimeError("Empty bid side")
-        c_ladder_export_levels(self._bid_export, data, self._core._tick_size, self._core._lot_size)
-        return PyOrderbookLevels.from_ptr(self._bid_export, data.num_levels)
+        if data.num_levels > (<size_t>-1) // sizeof(OrderbookLevel):
+            raise MemoryError("Requested levels count exceeds addressable memory")
+        cdef OrderbookLevel* new_levels = <OrderbookLevel*>malloc(
+            <size_t>data.num_levels * sizeof(OrderbookLevel)
+        )
+        if new_levels == NULL:
+            raise MemoryError("Failed to allocate bid levels")
+        c_ladder_export_levels(new_levels, data, self._core._tick_size, self._core._lot_size)
+        try:
+            return PyOrderbookLevels._create(data.num_levels, new_levels)
+        except:
+            free(new_levels)
+            raise
 
     cpdef get_asks(self):
         cdef OrderbookLadderData* data = self._core.get_asks_data()
         if data.num_levels == 0:
             raise RuntimeError("Empty ask side")
-        c_ladder_export_levels(self._ask_export, data, self._core._tick_size, self._core._lot_size)
-        return PyOrderbookLevels.from_ptr(self._ask_export, data.num_levels)
+        if data.num_levels > (<size_t>-1) // sizeof(OrderbookLevel):
+            raise MemoryError("Requested levels count exceeds addressable memory")
+        cdef OrderbookLevel* new_levels = <OrderbookLevel*>malloc(
+            <size_t>data.num_levels * sizeof(OrderbookLevel)
+        )
+        if new_levels == NULL:
+            raise MemoryError("Failed to allocate ask levels")
+        c_ladder_export_levels(new_levels, data, self._core._tick_size, self._core._lot_size)
+        try:
+            return PyOrderbookLevels._create(data.num_levels, new_levels)
+        except:
+            free(new_levels)
+            raise
 
     cpdef get_bids_numpy(self):
         cdef OrderbookLadderData* data = self._core.get_bids_data()
@@ -350,6 +417,15 @@ cdef class PyAdvancedOrderbook:
         u64[:] ask_norders=None,
         u64[:] bid_norders=None,
     ):
+        if ask_prices is None:
+            raise TypeError("Argument 'ask_prices' must not be None")
+        if ask_sizes is None:
+            raise TypeError("Argument 'ask_sizes' must not be None")
+        if bid_prices is None:
+            raise TypeError("Argument 'bid_prices' must not be None")
+        if bid_sizes is None:
+            raise TypeError("Argument 'bid_sizes' must not be None")
+
         cdef:
             Py_ssize_t num_asks = ask_prices.shape[0]
             Py_ssize_t num_bids = bid_prices.shape[0]
@@ -418,6 +494,15 @@ cdef class PyAdvancedOrderbook:
         u64[:] ask_norders=None,
         u64[:] bid_norders=None,
     ):
+        if ask_prices is None:
+            raise TypeError("Argument 'ask_prices' must not be None")
+        if ask_sizes is None:
+            raise TypeError("Argument 'ask_sizes' must not be None")
+        if bid_prices is None:
+            raise TypeError("Argument 'bid_prices' must not be None")
+        if bid_sizes is None:
+            raise TypeError("Argument 'bid_sizes' must not be None")
+
         cdef:
             Py_ssize_t num_asks = ask_prices.shape[0]
             Py_ssize_t num_bids = bid_prices.shape[0]

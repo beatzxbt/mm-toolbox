@@ -14,6 +14,7 @@ Measures BytesRingBuffer operations:
 from __future__ import annotations
 
 import asyncio
+import gc
 import time
 from dataclasses import dataclass, field
 
@@ -27,6 +28,7 @@ try:
         BenchmarkCLI,
         BenchmarkReporter,
         BenchmarkRunner,
+        ComparativeReporter,
     )
 except ModuleNotFoundError:
     import sys
@@ -38,6 +40,7 @@ except ModuleNotFoundError:
         BenchmarkCLI,
         BenchmarkReporter,
         BenchmarkRunner,
+        ComparativeReporter,
     )
 
 
@@ -98,12 +101,13 @@ class BytesRingBufferBenchmark(BenchmarkRunner[BytesBenchmarkConfig]):
             only_insert_unique=self.config.only_insert_unique,
         )
 
-    def _run_benchmark_suite(self, rb: BytesRingBuffer) -> None:
+    def _run_benchmark_suite(self, subject: BytesRingBuffer) -> None:
         """Run all benchmark operations.
 
         Args:
-            rb: BytesRingBuffer instance to benchmark.
+            subject: BytesRingBuffer instance to benchmark.
         """
+        _ = subject
         print("Running synchronous benchmarks...")
         for item_size in self.config.item_sizes:
             self._run_sync_suite(item_size)
@@ -246,7 +250,7 @@ class BytesRingBufferBenchmark(BenchmarkRunner[BytesBenchmarkConfig]):
         for i in range(self.config.warmup_operations + self.config.num_operations):
             rb.insert(data[i % len(data)])
 
-        metrics = self.stats.add_operation(f"aconsume(size={item_size})")
+        metrics = self._require_stats().add_operation(f"aconsume(size={item_size})")
 
         for _ in range(self.config.warmup_operations):
             if not rb.is_empty():
@@ -273,7 +277,9 @@ class BytesRingBufferBenchmark(BenchmarkRunner[BytesBenchmarkConfig]):
             1, (self.config.num_operations + fill_size - 1) // fill_size
         )
 
-        metrics = self.stats.add_operation(f"aconsume_iterable(size={item_size})")
+        metrics = self._require_stats().add_operation(
+            f"aconsume_iterable(size={item_size})"
+        )
 
         for iteration in range(num_iterations):
             rb.insert_batch(data[:fill_size])
@@ -288,6 +294,56 @@ class BytesRingBufferBenchmark(BenchmarkRunner[BytesBenchmarkConfig]):
 
             if iteration >= (num_iterations // 10):
                 metrics.add_latency(elapsed // count if count > 0 else elapsed)
+
+
+def _run_multi_size(
+    base_config: BytesBenchmarkConfig,
+    *,
+    disable_async: bool,
+    only_insert_unique: bool,
+) -> None:
+    """Run benchmarks across multiple buffer capacities."""
+    sizes = [2**i for i in range(4, 13, 2)]
+    results = []
+    ref_item_size = base_config.item_sizes[0]
+
+    print(f"\n{'=' * 100}")
+    print(
+        "BytesRingBuffer Multi-Size "
+        f"(async={'disabled' if disable_async else 'enabled'}, "
+        f"unique={'enabled' if only_insert_unique else 'disabled'})"
+    )
+    print(f"{'=' * 100}")
+
+    for size in sizes:
+        print(f"\nTesting buffer size: {size}")
+        config = BytesBenchmarkConfig(
+            buffer_size=size,
+            num_operations=base_config.num_operations,
+            warmup_operations=base_config.warmup_operations,
+            item_sizes=base_config.item_sizes,
+            batch_sizes=base_config.batch_sizes,
+            only_insert_unique=only_insert_unique,
+            disable_async=disable_async,
+        )
+        benchmark = BytesRingBufferBenchmark(config)
+        stats = benchmark.run()
+        results.append((size, stats))
+        gc.collect()
+
+    reporter = ComparativeReporter(
+        f"Comparative Summary (mean latency ns, item size={ref_item_size}B)",
+        size_label="Buffer",
+    )
+    reporter.print_comparative_table(
+        results,
+        [
+            f"insert(size={ref_item_size})",
+            f"consume(size={ref_item_size})",
+            f"contains(size={ref_item_size})",
+            f"peekright(size={ref_item_size})",
+        ],
+    )
 
 
 def main() -> None:
@@ -307,7 +363,15 @@ def main() -> None:
     )
 
     if args.multi_size:
-        print("Multi-size benchmarking not yet implemented with new framework")
+        async_modes = [True, False] if args.compare_async else [True]
+        unique_modes = [False, True] if args.compare_unique else [False]
+        for disable_async in async_modes:
+            for only_unique in unique_modes:
+                _run_multi_size(
+                    config,
+                    disable_async=disable_async,
+                    only_insert_unique=only_unique,
+                )
         return
 
     if args.compare_async or args.compare_unique:

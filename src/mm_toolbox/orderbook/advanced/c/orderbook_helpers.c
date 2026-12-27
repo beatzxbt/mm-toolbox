@@ -40,7 +40,7 @@ static uint64_t divide_bounded_u128(
             (remainder_high == denominator_high && remainder_low >= denominator_low)) {
             uint64_t previous_low = remainder_low;
             remainder_low -= denominator_low;
-            remainder_high -= denominator_high + (previous_low < denominator_low);
+            remainder_high -= denominator_high + (uint64_t)(previous_low < denominator_low);
             quotient |= UINT64_C(1) << bit;
         }
     }
@@ -93,7 +93,7 @@ uint64_t orderbook_weighted_mid_tick(
     uint64_t distance = ask_ticks - bid_ticks;
     /* Unsigned addition wraps deliberately here; the carry preserves bit 64. */
     uint64_t total_low = bid_lots + ask_lots;
-    uint64_t total_high = total_low < bid_lots;
+    uint64_t total_high = (uint64_t)(total_low < bid_lots);
     uint64_t offset;
 #if defined(__SIZEOF_INT128__) && !defined(MM_TOOLBOX_FORCE_PORTABLE_WMID)
     /* distance*ask_lots < 2^128 and total size < 2^65. Their quotient is

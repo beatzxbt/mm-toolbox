@@ -9,7 +9,8 @@ Tests cdef fields and hot-path behavior that are inaccessible from pure Python:
 from __future__ import annotations
 
 from libc.stdint cimport int64_t as i64
-from picows.picows cimport _make_test_ws_frame, WSMsgType
+from picows import WSProtocolError
+from picows.picows cimport WSCloseCode, WSMsgType, _make_test_ws_frame
 
 from mm_toolbox.ringbuffer.bytes cimport BytesRingBuffer
 from mm_toolbox.websocket.connection cimport (
@@ -167,6 +168,20 @@ def unfinished_size(WsConnection conn):
     return conn._unfin_msg_size
 
 
+def in_fragment(WsConnection conn):
+    return bool(conn._in_fragment)
+
+
+def seed_unfin_fragment(WsConnection conn, bytes data):
+    conn._unfin_msg_buffer = bytearray(data)
+    conn._unfin_msg_size = len(data)
+    conn._in_fragment = True
+
+
+def has_transport(WsConnection conn):
+    return conn._transport is not None
+
+
 def test_receive_tail_reserve_and_retired_transport_cleanup():
     class ReadTransport:
         def __init__(self):
@@ -237,14 +252,18 @@ def test_spurious_pong_ignored():
     """Verify PONG without matching ping does not update latency."""
     cdef WsConnection conn = _make_conn()
     cdef double original_latency = conn._latency_ms
-    
-    # Simulate receiving a PONG when no ping was sent
+    conn._conn_state = ConnectionState.CONNECTED
+
     assert conn._tracker_ping_sent_time_ms == 0.0
-    
-    # on_ws_frame logic: if tracker == 0.0, the pong is ignored
-    # (the if condition `ping_sent_time_ms > 0.0` fails)
-    # So latency should remain unchanged
+    conn.on_ws_frame(
+        None, _make_test_ws_frame(WSMsgType.PONG, b"spurious", True, False)
+    )
+
     assert conn._latency_ms == original_latency
+    assert conn._heartbeat_pongs_received == 1
+    assert conn._heartbeat_pongs_matched == 0
+    assert conn._tracker_ping_sent_time_ms == 0.0
+    conn.close()
 
 
 # =============================================================================
@@ -252,52 +271,33 @@ def test_spurious_pong_ignored():
 # =============================================================================
 
 def test_unfin_buffer_cleared_on_close():
-    """Verify _unfin_msg_buffer and _unfin_msg_size reset on close()."""
+    """Verify _unfin_msg_buffer, _unfin_msg_size, and _in_fragment reset on close()."""
     cdef WsConnection conn = _make_conn()
-    # Simulate partial fragment state
     conn._unfin_msg_buffer = bytearray(b"partial")
     conn._unfin_msg_size = 7
-    
+    conn._in_fragment = True
+
     conn.close()
-    
+
     assert conn._unfin_msg_buffer == bytearray()
     assert conn._unfin_msg_size == 0
+    assert conn._in_fragment is False
 
 
 def test_unfin_buffer_cleared_on_disconnect():
-    """Verify _unfin_msg_buffer and _unfin_msg_size reset on disconnect."""
+    """Verify _unfin_msg_buffer, _unfin_msg_size, and _in_fragment reset on disconnect."""
     cdef WsConnection conn = _make_conn()
     conn._conn_state = ConnectionState.CONNECTED
     conn._unfin_msg_buffer = bytearray(b"partial")
     conn._unfin_msg_size = 7
-    
+    conn._in_fragment = True
+
     conn.on_ws_disconnected(None)
-    
+
     assert conn._unfin_msg_buffer == bytearray()
     assert conn._unfin_msg_size == 0
+    assert conn._in_fragment is False
     assert conn._conn_state == ConnectionState.DISCONNECTED
-
-
-def test_unfin_buffer_cleared_on_connect():
-    """Verify stale fragment state is cleared on new connection."""
-    cdef WsConnection conn = _make_conn()
-    conn._unfin_msg_buffer = bytearray(b"stale")
-    conn._unfin_msg_size = 5
-    conn._conn_state = ConnectionState.DISCONNECTED
-    
-    # Simulate connection (we can't easily mock WSTransport, but we can test
-    # the state transitions that on_ws_connected performs)
-    conn._should_stop = False
-    conn._seq_id = 0
-    conn._conn_state = ConnectionState.CONNECTED
-    conn._tracker_ping_sent_time_ms = 0.0
-    conn._tracker_pong_recv_time_ms = 0.0
-    conn._unfin_msg_buffer.clear()
-    conn._unfin_msg_size = 0
-    
-    assert conn._unfin_msg_buffer == bytearray()
-    assert conn._unfin_msg_size == 0
-    assert conn._conn_state == ConnectionState.CONNECTED
 
 
 # =============================================================================
@@ -314,9 +314,9 @@ def test_disconnect_sets_transport_none():
     """Verify on_ws_disconnected sets _transport to None."""
     cdef WsConnection conn = _make_conn()
     conn._conn_state = ConnectionState.CONNECTED
-    
+
     conn.on_ws_disconnected(None)
-    
+
     assert conn._transport is None
     assert conn._loop is None
     assert conn._conn_state == ConnectionState.DISCONNECTED
@@ -327,23 +327,223 @@ def test_disconnect_sets_transport_none():
 # =============================================================================
 
 def test_should_stop_blocks_frame_processing():
-    """Verify _should_stop=True with DISCONNECTED state blocks frame processing.
-
-    Expected: on_ws_frame returns early, leaving ringbuffer empty.
-    """
+    """Verify _should_stop=True or non-CONNECTED state blocks on_ws_frame processing."""
     cdef WsConnection conn = _make_conn()
     cdef BytesRingBuffer rb = conn._ringbuffer
-    
+
+    # Case 1: _should_stop=True even while state is CONNECTED
+    conn._conn_state = ConnectionState.CONNECTED
     conn._should_stop = True
-    conn._conn_state = ConnectionState.DISCONNECTED
-    
-    # With _should_stop=True and state != CONNECTED, on_ws_frame returns early
-    # We verify the guard condition directly
-    assert conn._should_stop is True
-    assert conn._conn_state != ConnectionState.CONNECTED
-    
-    # Ringbuffer should be empty (no frames processed)
+    conn.on_ws_frame(
+        None, _make_test_ws_frame(WSMsgType.TEXT, b"blocked-stop", True, False)
+    )
     assert rb.is_empty()
+    assert conn.get_seq_id() == 0
+
+    # Case 2: state is DISCONNECTED while _should_stop=False
+    conn._should_stop = False
+    conn._conn_state = ConnectionState.DISCONNECTED
+    conn.on_ws_frame(
+        None, _make_test_ws_frame(WSMsgType.TEXT, b"blocked-state", True, False)
+    )
+    assert rb.is_empty()
+    assert conn.get_seq_id() == 0
+
+    # Contrast: CONNECTED with _should_stop=False delivers frames
+    conn._conn_state = ConnectionState.CONNECTED
+    conn.on_ws_frame(
+        None, _make_test_ws_frame(WSMsgType.TEXT, b"allowed", True, False)
+    )
+    assert rb.consume() == b"allowed"
+    assert conn.get_seq_id() == 1
+    conn.close()
+
+
+# =============================================================================
+# RFC 6455 Fragmentation & Overflow Tests (C2)
+# =============================================================================
+
+def test_fragment_3_part_overflow_raises_message_too_big_and_blocks_trailing():
+    """A 3-fragment message overflowing max_frame_size raises MESSAGE_TOO_BIG and never delivers trailing fragments."""
+    cdef WsConnection conn = _make_conn(max_frame_size=10)
+    cdef BytesRingBuffer rb = conn._ringbuffer
+    conn._conn_state = ConnectionState.CONNECTED
+
+    conn.on_ws_frame(None, _make_test_ws_frame(WSMsgType.TEXT, b"123456", False, False))
+    assert conn._in_fragment is True
+    assert conn._unfin_msg_size == 6
+    assert rb.is_empty()
+
+    try:
+        conn.on_ws_frame(
+            None, _make_test_ws_frame(WSMsgType.CONTINUATION, b"789012", False, False)
+        )
+        raise AssertionError("Expected WSProtocolError(MESSAGE_TOO_BIG)")
+    except WSProtocolError as exc:
+        assert exc.code == WSCloseCode.MESSAGE_TOO_BIG
+
+    assert conn._in_fragment is False
+    assert conn._unfin_msg_size == 0
+    assert conn._unfin_msg_buffer == bytearray()
+    assert conn._should_stop is True
+
+    # Trailing continuation fragment in the same read batch must never be delivered.
+    conn.on_ws_frame(
+        None, _make_test_ws_frame(WSMsgType.CONTINUATION, b"tail", True, False)
+    )
+    assert rb.is_empty()
+    conn.close()
+
+
+def test_stray_continuation_raises_protocol_error():
+    """A CONTINUATION frame without an active fragmented message raises PROTOCOL_ERROR."""
+    cdef WsConnection conn
+    for fin in (True, False):
+        conn = _make_conn(max_frame_size=64)
+        conn._conn_state = ConnectionState.CONNECTED
+        try:
+            conn.on_ws_frame(
+                None, _make_test_ws_frame(WSMsgType.CONTINUATION, b"stray", fin, False)
+            )
+            raise AssertionError("Expected WSProtocolError(PROTOCOL_ERROR)")
+        except WSProtocolError as exc:
+            assert exc.code == WSCloseCode.PROTOCOL_ERROR
+        assert conn._ringbuffer.is_empty()
+        assert conn._in_fragment is False
+        conn.close()
+
+
+def test_interleaved_data_frame_during_fragment_raises_protocol_error():
+    """Receiving TEXT or BINARY while a fragmented message is active raises PROTOCOL_ERROR."""
+    cdef WsConnection conn
+    for bad_type in (WSMsgType.TEXT, WSMsgType.BINARY):
+        conn = _make_conn(max_frame_size=64)
+        conn._conn_state = ConnectionState.CONNECTED
+        conn.on_ws_frame(
+            None, _make_test_ws_frame(WSMsgType.TEXT, b"part1", False, False)
+        )
+        assert conn._in_fragment is True
+        try:
+            conn.on_ws_frame(
+                None, _make_test_ws_frame(bad_type, b"interleaved", True, False)
+            )
+            raise AssertionError("Expected WSProtocolError(PROTOCOL_ERROR)")
+        except WSProtocolError as exc:
+            assert exc.code == WSCloseCode.PROTOCOL_ERROR
+        assert conn._ringbuffer.is_empty()
+        assert conn._in_fragment is False
+        assert conn._unfin_msg_size == 0
+        assert conn._unfin_msg_buffer == bytearray()
+        conn.close()
+
+
+def test_control_frame_interleaved_in_fragment_preserves_state():
+    """PING/PONG frames interleaved inside a fragmented message do not break reassembly."""
+    cdef WsConnection conn = _make_conn(max_frame_size=64)
+    conn._conn_state = ConnectionState.CONNECTED
+
+    conn.on_ws_frame(None, _make_test_ws_frame(WSMsgType.TEXT, b"hello ", False, False))
+    assert conn._in_fragment is True
+
+    # Interleaved control frames (PING/PONG) must preserve _in_fragment & buffer
+    conn.on_ws_frame(None, _make_test_ws_frame(WSMsgType.PONG, b"pong", True, False))
+    conn.on_ws_frame(None, _make_test_ws_frame(WSMsgType.PING, b"ping", True, False))
+    assert conn._in_fragment is True
+    assert conn._unfin_msg_size == 6
+
+    conn.on_ws_frame(
+        None, _make_test_ws_frame(WSMsgType.CONTINUATION, b"world", True, False)
+    )
+    assert conn._in_fragment is False
+    assert conn._unfin_msg_size == 0
+    assert conn._ringbuffer.consume() == b"hello world"
+    conn.close()
+
+
+def test_empty_first_fragment_reassembles_cleanly():
+    """An empty first fragment (fin=0) followed by CONTINUATION (fin=1) delivers properly."""
+    cdef WsConnection conn = _make_conn(max_frame_size=64)
+    conn._conn_state = ConnectionState.CONNECTED
+
+    conn.on_ws_frame(None, _make_test_ws_frame(WSMsgType.TEXT, b"", False, False))
+    assert conn._in_fragment is True
+    conn.on_ws_frame(
+        None, _make_test_ws_frame(WSMsgType.CONTINUATION, b"body", True, False)
+    )
+    assert conn._in_fragment is False
+    assert conn._ringbuffer.consume() == b"body"
+    conn.close()
+
+
+# =============================================================================
+# ReceiveBuffer Failing Transport Isolation (H4) & 64-bit seq_id (M1)
+# =============================================================================
+
+def test_receive_buffer_transport_exception_isolation():
+    """A failing transport must not block sibling transports from pausing or resuming."""
+    class GoodTransport:
+        def __init__(self):
+            self.paused = 0
+            self.resumed = 0
+
+        def pause_reading(self):
+            self.paused += 1
+
+        def resume_reading(self):
+            self.resumed += 1
+
+    class BrokenTransport:
+        def __init__(self):
+            self.pause_attempts = 0
+            self.resume_attempts = 0
+
+        def pause_reading(self):
+            self.pause_attempts += 1
+            raise RuntimeError("transport closed")
+
+        def resume_reading(self):
+            self.resume_attempts += 1
+            raise RuntimeError("transport closed")
+
+    cdef _ReceiveBuffer ring = _ReceiveBuffer(8)
+    ring.configure(8192)
+    first = GoodTransport()
+    broken = BrokenTransport()
+    second = GoodTransport()
+    ring._register(first)
+    ring._register(broken)
+    ring._register(second)
+
+    ring.insert(b"one")
+    ring._prepare(12)
+    assert ring.is_reading_paused()
+    assert first.paused == 1
+    assert broken.pause_attempts == 1
+    assert second.paused == 1
+
+    # Registering another broken transport while paused must not raise
+    late_broken = BrokenTransport()
+    ring._register(late_broken)
+    assert late_broken.pause_attempts == 1
+
+    # Consuming below low watermark must resume siblings despite broken transports
+    assert ring.consume() == b"one"
+    assert not ring.is_reading_paused()
+    assert first.resumed == 1
+    assert broken.resume_attempts == 1
+    assert second.resumed == 1
+
+
+def test_seq_id_64bit_no_truncation():
+    """get_seq_id() returns full 64-bit signed int without 32-bit overflow."""
+    cdef WsConnection conn = _make_conn()
+    conn._seq_id = 0x7FFFFFFF  # 2_147_483_647 (INT32_MAX)
+    conn._buffer_message(b"tick")
+    assert conn.get_seq_id() == 0x80000000
+
+    conn._seq_id = (1 << 40) + 99
+    assert conn.get_seq_id() == (1 << 40) + 99
+    conn.close()
 
 
 def test_should_stop_initially_false():

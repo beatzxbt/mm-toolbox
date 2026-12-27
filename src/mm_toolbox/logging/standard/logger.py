@@ -1,11 +1,12 @@
 """Standard single-process logger implementation."""
 
 import atexit
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 import sys
 import traceback
 from types import TracebackType
 from typing import Self
+import weakref
 
 from mm_toolbox.logging.standard.config import (
     LoggerConfig,
@@ -15,9 +16,21 @@ from mm_toolbox.logging.standard.config import (
     INFO_LEVEL,
     WARNING_LEVEL,
     ERROR_LEVEL,
+    _validate_log_level,
 )
 from mm_toolbox.logging.standard.handlers import BaseLogHandler
 from mm_toolbox.time.time import time_iso8601, time_monotonic_ns
+
+
+def _make_atexit_shutdown(logger_ref: weakref.ref["Logger"]) -> Callable[[], None]:
+    """Create an atexit callback that does not strongly retain the Logger."""
+
+    def _shutdown() -> None:
+        logger = logger_ref()
+        if logger is not None:
+            logger.shutdown()
+
+    return _shutdown
 
 
 class Logger:
@@ -61,9 +74,27 @@ class Logger:
                 raise TypeError(
                     "Invalid handler; handler must inherit from BaseLogHandler"
                 )
-            handler.open()
 
-        atexit.register(self.shutdown)
+        opened: list[BaseLogHandler] = []
+        try:
+            for handler in self._handlers:
+                handler.open()
+                opened.append(handler)
+        except Exception:
+            for handler in reversed(opened):
+                try:
+                    handler.close()
+                except Exception as close_exc:
+                    handler._handle_exception(close_exc, "close")
+            raise
+
+        callback = _make_atexit_shutdown(weakref.ref(self))
+        self._atexit_callback: Callable[[], None] | None = callback
+        atexit.register(callback)
+        self._atexit_finalizer = weakref.finalize(self, atexit.unregister, callback)
+        # Do not run unregister via weakref's own atexit hook (LIFO could
+        # unregister `callback` before atexit flushes a live Logger on exit).
+        self._atexit_finalizer.atexit = False
 
     def _should_flush(self) -> bool:
         """Determine whether the internal buffer meets flush criteria.
@@ -144,7 +175,11 @@ class Logger:
                     handler.close()
                 except Exception as exc:
                     handler._handle_exception(exc, "close")
-            atexit.unregister(self.shutdown)
+            callback = self._atexit_callback
+            if callback is not None:
+                self._atexit_callback = None
+                atexit.unregister(callback)
+            self._atexit_finalizer.detach()
 
     def trace(self, msg: str) -> None:
         """Send a trace-level log message.
@@ -203,8 +238,11 @@ class Logger:
             level (LogLevel): New base log level.
 
         """
-        self.debug(f"Changing base log level from {self._config.base_level} to {level}")
-        self._config.set_base_level(level)
+        validated = _validate_log_level(level)
+        self.debug(
+            f"Changing base log level from {self._config.base_level} to {validated}"
+        )
+        self._config.set_base_level(validated)
 
     def is_running(self) -> bool:
         """Return whether the logger is still active.

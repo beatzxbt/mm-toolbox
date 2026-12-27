@@ -15,6 +15,7 @@ import asyncio
 import multiprocessing
 import time
 from dataclasses import dataclass
+from typing import Protocol
 
 import numpy as np
 import websockets
@@ -46,10 +47,27 @@ from benchmarks.websocket.inbound import (
 # ---------------------------------------------------------------------------
 
 
+class _BenchmarkProcess(Protocol):
+    """Minimal process interface required by _join_benchmark_process."""
+
+    @property
+    def exitcode(self) -> int | None: ...
+
+    def join(self, timeout: float | None = None) -> None: ...
+
+    def is_alive(self) -> bool: ...
+
+    def terminate(self) -> None: ...
+
+    def kill(self) -> None: ...
+
+    def close(self) -> None: ...
+
+
 class LocalSinkServer:
     """Read and count outbound messages without adding echo traffic."""
 
-    def __init__(self, host: str = "127.0.0.1", port: int = 8765) -> None:
+    def __init__(self, host: str = "127.0.0.1", port: int = 0) -> None:
         self.host = host
         self.port = port
         self._server: websockets.Server | None = None
@@ -70,6 +88,10 @@ class LocalSinkServer:
         self._server = await websockets.serve(
             self._handle_connection, self.host, self.port, ping_interval=None
         )
+        sockets = self._server.sockets
+        if not sockets:
+            raise RuntimeError("Local sink did not bind a listening socket")
+        self.port = int(sockets[0].getsockname()[1])
 
     async def stop(self) -> None:
         """Stop the echo server."""
@@ -109,7 +131,7 @@ class BenchmarkConfig:
     """Configuration for local websocket benchmark."""
 
     server_host: str = "127.0.0.1"
-    server_port: int = 8765
+    server_port: int = 0
     message_size: int = 128
     pool_connections: int = 3
     num_messages: int = 10_000
@@ -277,6 +299,7 @@ async def _benchmark_pool(config: BenchmarkConfig) -> dict:
         async with pool:
             if pool.get_connection_count() != config.pool_connections:
                 raise RuntimeError("WsPool did not connect every local socket")
+            messages_before_broadcast = server.received_messages
             for _ in range(config.warmup_messages):
                 pool.send_data(msg, only_fastest=False)
 
@@ -290,7 +313,6 @@ async def _benchmark_pool(config: BenchmarkConfig) -> dict:
                 op_start = time.perf_counter_ns()
                 pool.send_data(msg, only_fastest=False)
                 broadcast_latencies.append(time.perf_counter_ns() - op_start)
-            messages_before_broadcast = server.received_messages
             await server.wait_for_messages(
                 messages_before_broadcast
                 + config.pool_connections
@@ -558,7 +580,7 @@ def main() -> None:
 
 
 def _join_benchmark_process(
-    process: multiprocessing.Process,
+    process: _BenchmarkProcess,
     name: str,
     timeout_s: float = 60.0,
     cleanup_timeout_s: float = 5.0,

@@ -10,15 +10,18 @@ error handling).
 
 import asyncio
 import json
-from typing import cast
 import os
+from pathlib import Path
 import queue
+import subprocess
+import sys
 import threading
-import tempfile
-from mm_toolbox.time import time_monotonic_ns
+from typing import cast
 from unittest.mock import patch
 
 import pytest
+
+from mm_toolbox.time import time_monotonic_ns
 
 from mm_toolbox.logging.standard.handlers import (
     BaseLogHandler,
@@ -170,85 +173,191 @@ class TestBaseLogHandlerErrorHandling:
 class TestFileLogHandler:
     """Layer 2 — ``FileLogHandler`` concrete behaviour."""
 
-    def test_file_handler_requires_txt_extension(self) -> None:
+    def test_file_handler_requires_txt_extension(self, tmp_path: Path) -> None:
         """Given a non-``.txt`` path, construction raises ValueError."""
         with pytest.raises(ValueError):
-            FileLogHandler("/tmp/log.dat")
+            FileLogHandler(str(tmp_path / "log.dat"))
 
-    def test_file_handler_creates_file(self) -> None:
+    def test_file_handler_creates_file(self, tmp_path: Path) -> None:
         """Given ``create=True`` and a missing file, the file is created on ``open()``."""
-        with tempfile.NamedTemporaryFile(suffix=".txt", delete=False) as tmp:
-            path = tmp.name
-        os.remove(path)
+        path = tmp_path / "created.txt"
 
-        handler = FileLogHandler(path, create=True)
+        handler = FileLogHandler(str(path), create=True)
+        try:
+            handler.open()
+            assert path.exists()
+        finally:
+            handler.close()
+
+    def test_file_handler_create_false_missing_raises(self, tmp_path: Path) -> None:
+        """Given ``create=False`` and a missing file, ``open()`` raises FileNotFoundError."""
+        path = tmp_path / "missing.txt"
+        handler = FileLogHandler(str(path), create=False)
+        with pytest.raises(FileNotFoundError):
+            handler.open()
+        assert not handler._is_open
+        assert handler._file is None
+        assert not path.exists()
+
+    def test_file_handler_create_true_never_truncates_existing_file(
+        self, tmp_path: Path
+    ) -> None:
+        """Opening an existing file with ``create=True`` appends without any 'w' open."""
+        path = tmp_path / "existing.txt"
+        path.write_text("existing content\n", encoding="utf-8")
+
+        orig_open = open
+        modes_seen: list[str] = []
+
+        def tracked_open(file, mode="r", *args, **kwargs):
+            if str(file) == str(path):
+                modes_seen.append(mode)
+            return orig_open(file, mode, *args, **kwargs)
+
+        handler = FileLogHandler(str(path), create=True)
+        try:
+            with patch("builtins.open", side_effect=tracked_open):
+                handler.open()
+                handler.push(["new line"])
+        finally:
+            handler.close()
+
+        assert modes_seen == ["a"]
+        assert path.read_text(encoding="utf-8").splitlines() == [
+            "existing content",
+            "new line",
+        ]
+
+    def test_file_handler_open_is_idempotent(self, tmp_path: Path) -> None:
+        """Calling ``open()`` twice retains the same file handle without leaking an FD."""
+        path = tmp_path / "idempotent.txt"
+        handler = FileLogHandler(str(path), create=True)
+        orig_open = open
+        try:
+            with patch("builtins.open", wraps=orig_open) as mock_open:
+                handler.open()
+                first_handle = handler._file
+                handler.open()
+                assert handler._file is first_handle
+                assert mock_open.call_count == 1
+        finally:
+            handler.close()
+
+    def test_file_handler_push_on_unopened_or_closed_raises(
+        self, tmp_path: Path
+    ) -> None:
+        """Pushing non-empty logs before open or after close raises RuntimeError."""
+        path = tmp_path / "lifecycle.txt"
+        handler = FileLogHandler(str(path), create=True)
+        with pytest.raises(RuntimeError, match="not open"):
+            handler.push(["before open"])
+
         handler.open()
-        assert os.path.exists(path)
+        handler.push(["while open"])
         handler.close()
-        os.remove(path)
 
-    def test_file_handler_appends_to_file(self) -> None:
+        with pytest.raises(RuntimeError, match="closed"):
+            handler.push(["after close"])
+        assert path.read_text(encoding="utf-8").splitlines() == ["while open"]
+
+    def test_file_handler_utf8_under_lc_all_c(self, tmp_path: Path) -> None:
+        """UTF-8 log messages write cleanly even under ``LC_ALL=C``."""
+        path = tmp_path / "utf8.txt"
+        script = (
+            "import sys\n"
+            "from mm_toolbox.logging.standard.handlers import FileLogHandler\n"
+            "h = FileLogHandler(sys.argv[1], create=True)\n"
+            "try:\n"
+            "    h.open()\n"
+            "    h.push(['caf\\u00e9 \\u65e5\\u672c\\u8a9e \\U0001f680'])\n"
+            "finally:\n"
+            "    h.close()\n"
+        )
+        env = dict(os.environ)
+        env["LC_ALL"] = "C"
+        env["LANG"] = "C"
+        env["PYTHONUTF8"] = "0"
+        env["PYTHONCOERCECLOCALE"] = "0"
+        result = subprocess.run(
+            [sys.executable, "-c", script, str(path)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert result.returncode == 0, result.stderr
+        assert not result.stderr
+        assert path.read_text(encoding="utf-8").splitlines() == ["café 日本語 🚀"]
+
+    def test_file_handler_appends_to_file(self, tmp_path: Path) -> None:
         """Given an existing file with content, new logs are appended without truncation."""
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as tmp:
-            tmp.write("existing line\n")
-            path = tmp.name
+        path = tmp_path / "append.txt"
+        path.write_text("existing line\n", encoding="utf-8")
 
-        handler = FileLogHandler(path)
-        handler.open()
-        handler.push(["msg1", "msg2"])
-        handler.close()
+        handler = FileLogHandler(str(path))
+        try:
+            handler.open()
+            handler.push(["msg1", "msg2"])
+        finally:
+            handler.close()
 
-        with open(path) as f:
-            content = f.read()
-
+        content = path.read_text(encoding="utf-8")
         assert "existing line" in content
         assert "msg1" in content
         assert "msg2" in content
-        os.remove(path)
 
-    def test_file_handler_multiple_flushes(self) -> None:
+    def test_file_handler_multiple_flushes(self, tmp_path: Path) -> None:
         """Given multiple ``push()`` calls, each batch appears as a separate line."""
-        with tempfile.NamedTemporaryFile(suffix=".txt", delete=False) as tmp:
-            path = tmp.name
+        path = tmp_path / "multi.txt"
+        path.touch()
 
-        handler = FileLogHandler(path)
-        handler.open()
-        handler.push(["batch1"])
-        handler.push(["batch2", "batch3"])
-        handler.close()
+        handler = FileLogHandler(str(path))
+        try:
+            handler.open()
+            handler.push(["batch1"])
+            handler.push(["batch2", "batch3"])
+        finally:
+            handler.close()
 
-        with open(path) as f:
-            lines = f.read().strip().split("\n")
-
+        lines = path.read_text(encoding="utf-8").strip().split("\n")
         assert lines == ["batch1", "batch2", "batch3"]
-        os.remove(path)
 
-    def test_file_handler_open_close_lifecycle(self) -> None:
+    def test_file_handler_open_close_lifecycle(self, tmp_path: Path) -> None:
         """Given a handler, ``open()`` acquires the file handle and ``close()`` releases it."""
-        with tempfile.NamedTemporaryFile(suffix=".txt", delete=False) as tmp:
-            path = tmp.name
+        path = tmp_path / "open_close.txt"
+        path.touch()
 
-        handler = FileLogHandler(path)
+        handler = FileLogHandler(str(path))
         assert not handler._is_open
-        handler.open()
-        assert handler._is_open
-        assert handler._file is not None
-        handler.close()
+        try:
+            handler.open()
+            assert handler._is_open
+            assert handler._file is not None
+        finally:
+            handler.close()
         assert not handler._is_open
         assert handler._file is None
-        os.remove(path)
 
 
 class TestDiscordLogHandler:
     """Layer 1 — ``DiscordLogHandler`` primitive validation tests."""
 
     def test_discord_validates_webhook_url(self) -> None:
-        """Given an invalid or non-Discord URL, construction raises ValueError."""
+        """Given an invalid or non-Discord URL, construction raises ValueError without echoing secrets."""
+        with pytest.raises(ValueError) as exc_info:
+            DiscordLogHandler(
+                "http://discord.com/api/webhooks/12345/SUPER_SECRET_TOKEN"
+            )
+        assert "SUPER_SECRET_TOKEN" not in str(exc_info.value)
+
         with pytest.raises(ValueError):
             DiscordLogHandler("https://example.com/webhook")
 
         with pytest.raises(ValueError):
             DiscordLogHandler("not-a-url")
+
+        with pytest.raises(ValueError):
+            DiscordLogHandler("https://discord.com/api/webhooks/")
 
         handler = DiscordLogHandler("https://discord.com/api/webhooks/123/abc")
         assert handler.url == "https://discord.com/api/webhooks/123/abc"
@@ -382,8 +491,7 @@ class TestDiscordPush:
             handler.close()
         assert len(session.calls) == 1
 
-    @pytest.mark.asyncio
-    async def test_delivery_queue_is_bounded(self, monkeypatch):
+    def test_delivery_queue_is_bounded(self, monkeypatch):
         handler = DiscordLogHandler("https://discord.com/api/webhooks/123/abc")
         handler._delivery_queue = queue.Queue(maxsize=1)
         started = threading.Event()
@@ -401,21 +509,40 @@ class TestDiscordPush:
             lambda messages, max_chars: ["one", "two", "three"],
         )
         handler.set_error_handler(lambda exc, ctx: errors.append((exc, ctx)))
-        handler.push(["batch"])
-        assert started.wait(1.0)
-        assert any(isinstance(exc, OverflowError) for exc, _ in errors)
-        release.set()
-        handler.close()
+        try:
+            handler.push(["batch"])
+            assert started.wait(1.0)
+            assert any(isinstance(exc, OverflowError) for exc, _ in errors)
+        finally:
+            release.set()
+            handler.close()
 
 
 class TestTelegramLogHandler:
-    """Layer 1 — ``TelegramLogHandler`` primitive storage tests."""
+    """Layer 1 — ``TelegramLogHandler`` primitive storage and validation tests."""
 
     def test_telegram_stores_config(self) -> None:
         """Given a token and chat ID, both are retained and the URL contains the token."""
         handler = TelegramLogHandler("my-token", "my-chat-id")
         assert handler.chat_id == "my-chat-id"
         assert "my-token" in handler.url
+
+    @pytest.mark.parametrize(
+        "bad_token",
+        ["", "   ", "token with space", "token\nnewline", "token/slash", "tok\ttab"],
+    )
+    def test_telegram_rejects_invalid_bot_token(self, bad_token: str) -> None:
+        """Invalid bot tokens are rejected without echoing the token value."""
+        with pytest.raises(ValueError) as exc_info:
+            TelegramLogHandler(bad_token, "valid-chat")
+        if bad_token.strip():
+            assert bad_token not in str(exc_info.value)
+
+    @pytest.mark.parametrize("bad_chat_id", ["", "   ", "\t\n"])
+    def test_telegram_rejects_invalid_chat_id(self, bad_chat_id: str) -> None:
+        """Empty or whitespace-only chat IDs are rejected."""
+        with pytest.raises(ValueError):
+            TelegramLogHandler("valid-token", bad_chat_id)
 
 
 class TestTelegramChunking:
@@ -692,3 +819,131 @@ def test_remote_session_close_error_does_not_leave_loop_open():
     assert len(errors) == 1
     assert str(errors[0][0]) == "injected session close failure"
     assert errors[0][1] == "session close"
+
+
+def test_close_with_zero_remaining_reports_timeout_error():
+    """An in-flight delivery cancelled with remaining == 0 still reports TimeoutError."""
+    handler = _Standard()
+    entered = threading.Event()
+    errors: list[tuple[BaseException, str]] = []
+    handler.set_error_handler(lambda exc, ctx: errors.append((exc, ctx)))
+
+    async def blocked(item):
+        entered.set()
+        await asyncio.Future()
+
+    try:
+        assert handler._enqueue_delivery("item", blocked)
+        assert entered.wait(1.0)
+        handler.close(timeout_s=0.0)
+        if handler._delivery_thread is not None:
+            handler._delivery_thread.join(timeout=2.0)
+    finally:
+        if handler._delivery_thread is not None and handler._delivery_thread.is_alive():
+            handler._delivery_thread.join(timeout=2.0)
+
+    assert any(
+        isinstance(exc, TimeoutError)
+        and "exceeded handler close deadline" in str(exc)
+        and ctx == "close"
+        for exc, ctx in errors
+    )
+
+
+def test_idle_close_wakes_immediately_without_spurious_timeout():
+    """Closing an idle delivery worker with a short timeout does not wait 10ms or error."""
+    handler = _Standard()
+    delivered = threading.Event()
+    errors: list[tuple[BaseException, str]] = []
+    handler.set_error_handler(lambda exc, ctx: errors.append((exc, ctx)))
+
+    async def deliver(item):
+        delivered.set()
+
+    try:
+        assert handler._enqueue_delivery("ping", deliver)
+        assert delivered.wait(1.0)
+        # Allow the worker to enter the idle wait branch cleanly
+        started = time_monotonic_ns() / 1e9
+        handler.close(timeout_s=0.005)
+        elapsed = (time_monotonic_ns() / 1e9) - started
+    finally:
+        if handler._delivery_thread is not None and handler._delivery_thread.is_alive():
+            handler._delivery_thread.join(timeout=2.0)
+
+    assert elapsed < 0.1
+    assert handler._delivery_thread is not None
+    assert not handler._delivery_thread.is_alive()
+    assert not errors
+
+
+def test_close_during_delivery_loop_startup_race():
+    """Calling close() before loop.run_until_complete starts still wakes shutdown_event."""
+    handler = _Standard()
+    before_run = threading.Event()
+    release_run = threading.Event()
+    entered = threading.Event()
+    cancelled = threading.Event()
+    errors: list[tuple[BaseException, str]] = []
+    handler.set_error_handler(lambda exc, ctx: errors.append((exc, ctx)))
+
+    orig_new_event_loop = asyncio.new_event_loop
+
+    def wrapped_new_event_loop():
+        loop = orig_new_event_loop()
+        orig_run = loop.run_until_complete
+
+        def paused_run(coro):
+            # Only pause on the first run_until_complete (_consume_deliveries),
+            # after _delivery_loop has registered the loop under _delivery_lock
+            # but while loop.is_running() is still False.
+            if not before_run.is_set():
+                before_run.set()
+                release_run.wait(timeout=2.0)
+            return orig_run(coro)
+
+        loop.run_until_complete = paused_run  # ty: ignore[invalid-assignment]
+        return loop
+
+    async def stalled(item):
+        entered.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    with patch(
+        "mm_toolbox.logging.standard.handlers.base.asyncio.new_event_loop",
+        side_effect=wrapped_new_event_loop,
+    ):
+        assert handler._enqueue_delivery("stalled", stalled)
+        assert before_run.wait(timeout=2.0)
+        close_done = threading.Event()
+
+        def do_close():
+            handler.close(timeout_s=0.05)
+            close_done.set()
+
+        closer = threading.Thread(target=do_close)
+        closer.start()
+        try:
+            deadline = (time_monotonic_ns() / 1e9) + 2.0
+            while (
+                not handler._delivery_stop.is_set()
+                and (time_monotonic_ns() / 1e9) < deadline
+            ):
+                pass
+            assert handler._delivery_stop.is_set()
+            release_run.set()
+            closer.join(timeout=2.0)
+        finally:
+            release_run.set()
+            closer.join(timeout=2.0)
+            if handler._delivery_thread is not None:
+                handler._delivery_thread.join(timeout=1.0)
+
+    assert close_done.is_set()
+    assert entered.is_set()
+    assert cancelled.is_set()
+    assert handler._delivery_thread is not None
+    assert not handler._delivery_thread.is_alive()

@@ -7,6 +7,7 @@ import math
 from collections.abc import Callable
 from typing import cast
 
+import msgspec
 import pytest
 
 from mm_toolbox.candles import (
@@ -102,11 +103,47 @@ def test_copy_preserves_metadata_and_owns_its_trade_list(
     assert len(copied.trades) == (2 if include_trades else 0)
 
 
-@pytest.mark.parametrize("capacity", [0, -1])
+@pytest.mark.parametrize("capacity", [0, -1, -100])
 def test_invalid_capacity(factory: CandleFactory, capacity: int) -> None:
-    error = ValueError if capacity == 0 else OverflowError
-    with pytest.raises(error):
+    with pytest.raises(ValueError):
         factory(capacity, True)
+
+
+@pytest.mark.parametrize("capacity", [0, -1, -100])
+def test_base_candles_invalid_capacity(capacity: int) -> None:
+    with pytest.raises(ValueError):
+        BaseCandles(num_candles=capacity)
+
+
+def test_base_candles_process_trade_not_implemented() -> None:
+    base = BaseCandles(num_candles=4)
+    with pytest.raises(NotImplementedError):
+        base.process_trade(trade(1000))
+    with pytest.raises(NotImplementedError):
+        base.initialize([trade(1000)])
+
+
+def test_empty_history_indexing_and_slicing_errors(factory: CandleFactory) -> None:
+    candles = factory(4, True)
+    with pytest.raises(IndexError):
+        _ = candles[0]
+    with pytest.raises(IndexError):
+        _ = candles[-1]
+    with pytest.raises(TypeError):
+        _ = candles[0:1]  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.asyncio
+async def test_non_power_of_two_capacity_history_and_pending_bounds() -> None:
+    # num_candles=3 rounds ringbuffer up to 4 while pending delivery maxlen stays 3.
+    candles = TickCandles(1, num_candles=3)
+    for ts in range(1, 7):
+        candles.process_trade(trade(ts))
+    assert len(candles) == 4
+    assert [c.close_time_ms for c in candles] == [3, 4, 5, 6]
+    with pytest.raises(RuntimeError, match="3 pending candles were dropped"):
+        await anext(candles)
+    assert [(await anext(candles)).close_time_ms for _ in range(3)] == [4, 5, 6]
 
 
 @pytest.mark.parametrize("store_trades", [False, True])
@@ -316,3 +353,237 @@ async def test_reinitialize_cancels_waiters_and_clears_pending_delivery() -> Non
     assert (await anext(candles)).close_time_ms == 0
     assert len(candles) == 1
     assert candles[0].close_time_ms == 0
+
+
+@pytest.mark.parametrize("factory", CLOSING_FACTORIES, ids=VARIANT_NAMES)
+def test_timestamps_above_2_pow_53_precision_and_stale_rejection(
+    factory: CandleFactory,
+) -> None:
+    candles = factory(8, True)
+    base_ts = (1 << 53) + 1  # Odd integer above 2**53; loses 1 bit if cast to float64.
+    candles.process_trade(trade(base_ts, price=100.0, size=1.0))
+    # base_ts - 1 == 2**53 rounds to the same float64 as base_ts; must be rejected as stale!
+    candles.process_trade(trade(base_ts - 1, price=999.0, size=50.0))
+    assert len(candles) == 0
+    assert candles.latest_candle.num_trades == 1
+    assert type(candles.latest_candle.open_time_ms) is int
+    assert candles.latest_candle.open_time_ms == base_ts
+
+    # Trigger closure with exact odd integer timestamp above 2**53.
+    next_ts = base_ts + 2000
+    candles.process_trade(trade(next_ts, price=102.0, size=1.0, is_buy=False))
+    # Stale timestamp one ms below next_ts must be rejected even though both round near 2**53.
+    candles.process_trade(trade(next_ts - 1, price=500.0, size=10.0))
+
+    assert len(candles) == 1
+    closed = candles[0]
+    assert type(closed.open_time_ms) is int
+    assert type(closed.close_time_ms) is int
+    assert closed.open_time_ms == base_ts
+    assert msgspec.json.decode(msgspec.json.encode(closed), type=Candle) == closed
+    if candles.latest_candle.num_trades > 0:
+        assert type(candles.latest_candle.open_time_ms) is int
+        assert type(candles.latest_candle.close_time_ms) is int
+        assert candles.latest_candle.close_time_ms == next_ts
+        assert (
+            msgspec.json.decode(msgspec.json.encode(candles.latest_candle), type=Candle)
+            == candles.latest_candle
+        )
+    else:
+        assert closed.close_time_ms == next_ts
+
+
+def test_timestamps_above_int64_precision_and_stale_rejection() -> None:
+    candles = TickCandles(2)
+    base_ts = (1 << 70) + 1
+    candles.process_trade(trade(base_ts, price=10.0))
+    candles.process_trade(trade(base_ts - 1, price=999.0))  # stale
+    candles.process_trade(trade(base_ts + 1, price=12.0, is_buy=False))
+    assert len(candles) == 1
+    assert candles[0].open_time_ms == base_ts
+    assert candles[0].close_time_ms == base_ts + 1
+    assert type(candles[0].open_time_ms) is int
+    assert type(candles[0].close_time_ms) is int
+    assert (
+        msgspec.json.decode(msgspec.json.encode(candles[0]), type=Candle) == candles[0]
+    )
+
+
+@pytest.mark.parametrize("factory", CLOSING_FACTORIES, ids=VARIANT_NAMES)
+@pytest.mark.parametrize("invalid", INVALID_TRADES)
+@pytest.mark.asyncio
+async def test_initialize_invalid_trade_is_atomic_for_state_and_waiters(
+    factory: CandleFactory, invalid: Trade
+) -> None:
+    candles = factory(8, True)
+    candles.process_trade(trade(1000, price=100.0, size=1.0))
+    candles.process_trade(trade(2000, price=102.0, size=1.0))
+    candles.process_trade(trade(2500, price=102.5, size=0.5))
+    # Drain pending closed candle so a waiter actually suspends.
+    while True:
+        try:
+            task = asyncio.create_task(anext(candles))
+            await asyncio.sleep(0)
+            if not task.done():
+                waiter = task
+                break
+            await task
+        except Exception:
+            raise
+
+    history_before = [c.copy() for c in candles]
+    latest_before = candles.latest_candle.copy()
+
+    with pytest.raises(ValueError):
+        candles.initialize([trade(5000, price=50.0), invalid])
+
+    assert [c for c in candles] == history_before
+    assert candles.latest_candle == latest_before
+    assert not waiter.done()
+    assert not waiter.cancelled()
+
+    # Stale trade relative to pre-error stream time (2500) is still ignored.
+    candles.process_trade(trade(2400, price=999.0, size=10.0))
+    assert candles.latest_candle == latest_before
+
+    # Closing a new candle still resolves the uncancelled waiter.
+    candles.process_trade(trade(4000, price=105.0, size=2.0))
+    delivered = await waiter
+    assert delivered is candles[-1]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_waiter_after_set_result_preserves_candle() -> None:
+    candles = TickCandles(1, num_candles=4)
+    waiter = asyncio.create_task(anext(candles))
+    await asyncio.sleep(0)
+
+    # Resolves waiter's future synchronously before waiter task resumes.
+    candles.process_trade(trade(1000))
+    # Cancel the task before it gets a chance to step and consume the result.
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+
+    # Candle 1000 must be re-enqueued rather than silently lost.
+    recovered = await anext(candles)
+    assert recovered.close_time_ms == 1000
+
+
+@pytest.mark.asyncio
+async def test_cancelled_waiter_after_set_result_with_peer_does_not_duplicate() -> None:
+    candles = TickCandles(1, num_candles=4)
+    cancelled_waiter = asyncio.create_task(anext(candles))
+    surviving_waiter = asyncio.create_task(anext(candles))
+    await asyncio.sleep(0)
+
+    candles.process_trade(trade(1000))
+    cancelled_waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cancelled_waiter
+    assert (await surviving_waiter).close_time_ms == 1000
+
+    # Because surviving_waiter already received 1000, no duplicate is pending.
+    next_waiter = asyncio.create_task(anext(candles))
+    await asyncio.sleep(0)
+    assert not next_waiter.done()
+    candles.process_trade(trade(2000))
+    assert (await next_waiter).close_time_ms == 2000
+
+
+@pytest.mark.asyncio
+async def test_all_waiters_cancelled_after_set_result_requeues_once_in_fifo_order() -> (
+    None
+):
+    candles = TickCandles(1, num_candles=4)
+    w1 = asyncio.create_task(anext(candles))
+    w2 = asyncio.create_task(anext(candles))
+    await asyncio.sleep(0)
+
+    candles.process_trade(trade(1000))
+    candles.process_trade(trade(2000))
+    w1.cancel()
+    w2.cancel()
+    for waiter in (w1, w2):
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+
+    # Re-enqueued 1000 must arrive once, ahead of 2000.
+    assert (await anext(candles)).close_time_ms == 1000
+    assert (await anext(candles)).close_time_ms == 2000
+    next_waiter = asyncio.create_task(anext(candles))
+    await asyncio.sleep(0)
+    assert not next_waiter.done()
+    next_waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await next_waiter
+
+
+@pytest.mark.asyncio
+async def test_cancelled_waiter_after_set_result_respects_pending_overrun() -> None:
+    candles = TickCandles(1, num_candles=1)
+    waiter = asyncio.create_task(anext(candles))
+    await asyncio.sleep(0)
+
+    candles.process_trade(trade(1000))
+    candles.process_trade(trade(2000))
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+
+    with pytest.raises(RuntimeError, match="1 pending candles were dropped"):
+        await anext(candles)
+    assert (await anext(candles)).close_time_ms == 2000
+
+
+@pytest.mark.asyncio
+async def test_cancelled_waiter_after_set_result_does_not_leak_across_reinitialize() -> (
+    None
+):
+    candles = TickCandles(1, num_candles=4)
+    waiter = asyncio.create_task(anext(candles))
+    await asyncio.sleep(0)
+
+    candles.process_trade(trade(1000))
+    waiter.cancel()
+    candles.initialize([trade(5000)])
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+
+    assert (await anext(candles)).close_time_ms == 5000
+
+
+def test_cumulative_vwap_overflow_safety() -> None:
+    candles = TickCandles(2)
+    candles.process_trade(trade(1000, price=1.0, size=1e308))
+    candles.process_trade(trade(2000, price=1.0, size=1e308))
+    assert len(candles) == 1
+    assert math.isfinite(candles[0].vwap)
+    assert candles[0].vwap == pytest.approx(1.0, rel=1e-12)
+
+    # Weighted average across unequal prices when both volume and size overflow.
+    candles.process_trade(trade(3000, price=1.0, size=1e308))
+    candles.process_trade(trade(4000, price=0.5, size=1e308, is_buy=False))
+    assert len(candles) == 2
+    assert math.isfinite(candles[1].vwap)
+    assert candles[1].vwap == pytest.approx(0.75, rel=1e-12)
+
+    # Volume overflow with finite total size.
+    candles.process_trade(trade(5000, price=1e200, size=1e108))
+    candles.process_trade(trade(6000, price=1e200, size=1e108))
+    assert len(candles) == 3
+    assert math.isfinite(candles[2].vwap)
+    assert candles[2].vwap == pytest.approx(1e200, rel=1e-12)
+
+    # Scale resets cleanly on the next normal candle.
+    candles.process_trade(trade(7000, price=10.0, size=1.0))
+    candles.process_trade(trade(8000, price=20.0, size=3.0))
+    assert candles[3].vwap == pytest.approx(17.5, rel=1e-12)
+
+    # Signed notional cancellation after rescaling.
+    signed = TickCandles(3)
+    signed.process_trade(trade(1, price=1e308, size=1.0))
+    signed.process_trade(trade(2, price=1e308, size=1.0))
+    signed.process_trade(trade(3, price=-1e308, size=1.0, is_buy=False))
+    assert math.isfinite(signed[0].vwap)
+    assert signed[0].vwap == pytest.approx(1e308 / 3.0, rel=1e-12)

@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import msgspec
 import numpy as np
 import numpy.typing as npt
 
 __all__ = ["Rounder", "RounderConfig"]
 
-class RounderConfig:
+class RounderConfig(msgspec.Struct):
     tick_size: float
     lot_size: float
     round_bids_down: bool
@@ -14,7 +15,6 @@ class RounderConfig:
 
     def __init__(
         self,
-        *,
         tick_size: float,
         lot_size: float,
         round_bids_down: bool,
@@ -28,11 +28,10 @@ class Rounder:
     """Rounding operations for prices and sizes.
 
     Args:
-        tick_size: Minimum price increment.
-        lot_size: Minimum size increment.
-
+        config: RounderConfig with tick_size, lot_size, and rounding flags.
     """
 
+    config: RounderConfig
     @property
     def tick_size(self) -> float: ...
     @property

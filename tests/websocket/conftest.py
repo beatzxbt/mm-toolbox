@@ -115,14 +115,16 @@ def _split_message(message: str | bytes, parts: int = 2) -> list[str] | list[byt
     Returns:
         Fragmented parts matching the input type.
     """
-    if parts <= 1:
-        return [message]
+    if isinstance(message, bytes):
+        length = len(message)
+        if parts <= 1 or length <= 1:
+            return [message]
+        step = max(1, length // parts)
+        return [message[i : i + step] for i in range(0, length, step)]
     length = len(message)
-    if length <= 1:
+    if parts <= 1 or length <= 1:
         return [message]
     step = max(1, length // parts)
-    if isinstance(message, bytes):
-        return [message[i : i + step] for i in range(0, length, step)]
     return [message[i : i + step] for i in range(0, length, step)]
 
 
@@ -180,7 +182,7 @@ class LocalWebSocketServer:
             await asyncio.sleep(0.01)
         clients = list(self._clients)
         if not clients:
-            return
+            raise TimeoutError(f"No WebSocket client connected within {timeout_s}s")
         await asyncio.gather(
             *[self._send_message(client, message) for client in clients],
             return_exceptions=True,
@@ -242,12 +244,15 @@ class LocalWebSocketServer:
                 if self.delay_ms > 0:
                     await asyncio.sleep(self.delay_ms / 1000)
                 await self._send_message(websocket, message)
+        except websockets.exceptions.ConnectionClosed:
+            pass
         finally:
             self._clients.discard(websocket)
 
     async def _handle_reject(self, websocket) -> None:
         """Reject connections immediately."""
-        await websocket.close(code=1000, reason="Rejected")
+        with contextlib.suppress(websockets.exceptions.ConnectionClosed):
+            await websocket.close(code=1000, reason="Rejected")
 
     async def _handle_invalid_frames(self, websocket) -> None:
         """Send malformed frames after the first client message."""
@@ -277,6 +282,8 @@ class LocalWebSocketServer:
                     with contextlib.suppress(Exception):
                         transport.close()
                 break
+        except websockets.exceptions.ConnectionClosed:
+            pass
         finally:
             self._clients.discard(websocket)
 
@@ -396,7 +403,6 @@ async def wait_for_latency_update(
     """
     loop = asyncio.get_running_loop()
     start = loop.time()
-    start + timeout_s
     while (loop.time() - start) < timeout_s:
         if conn.get_latency_ms() != 1000.0:
             return
@@ -620,7 +626,7 @@ def live_test_config() -> dict[str, Any]:
     }
 
 
-async def _until(predicate, timeout=3.0):
+async def _until(predicate: Callable[[], object], timeout: float = 3.0) -> None:
     async with asyncio.timeout(timeout):
         while not predicate():
             await asyncio.sleep(0.01)

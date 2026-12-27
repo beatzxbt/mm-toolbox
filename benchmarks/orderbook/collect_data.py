@@ -25,7 +25,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import TextIO
+from typing import Protocol
 
 import aiohttp
 import msgspec
@@ -96,6 +96,12 @@ class _BufferedEvents:
         return message_type, raw, recv_ts_ns
 
 
+class _TextWriter(Protocol):
+    """Minimal text sink protocol satisfied by file handles and StringIO."""
+
+    def write(self, s: str, /) -> int: ...
+
+
 class BinanceDataCollector:
     """Collects Binance orderbook data and writes to JSON Lines file."""
 
@@ -106,7 +112,7 @@ class BinanceDataCollector:
             config: Collection configuration.
         """
         self.config = config
-        self.output_file: TextIO | None = None
+        self.output_file: _TextWriter | None = None
         self.message_count = 0
         self.encoder = msgspec.json.Encoder()
         self._stop_event = asyncio.Event()

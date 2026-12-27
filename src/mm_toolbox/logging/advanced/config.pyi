@@ -5,16 +5,24 @@ from mm_toolbox.logging.advanced.pylog import PyLogLevel
 class LoggerConfig:
     """Configuration class for the logging system."""
 
-    base_level: int
-    do_stdout: bool
-    str_format: str
-    path: str
-    flush_interval_s: float
-    emit_internal: bool
-    shm_capacity_bytes: int
-    max_batch_messages: int
-    max_batch_bytes: int
-
+    @property
+    def base_level(self) -> int: ...
+    @property
+    def do_stdout(self) -> bool: ...
+    @property
+    def str_format(self) -> str: ...
+    @property
+    def path(self) -> str: ...
+    @property
+    def flush_interval_s(self) -> float: ...
+    @property
+    def emit_internal(self) -> bool: ...
+    @property
+    def shm_capacity_bytes(self) -> int: ...
+    @property
+    def max_batch_messages(self) -> int: ...
+    @property
+    def max_batch_bytes(self) -> int: ...
     def __init__(
         self,
         base_level: PyLogLevel | None = None,
@@ -38,7 +46,7 @@ class LoggerConfig:
                 Defaults to '%(asctime)s [%(levelname)s] %(name)s - %(message)s'.
                 Must contain at least %(message)s to be valid.
             path: The connection path for the transport protocol. Defaults to a randomized per-process path.
-            flush_interval_s: Timeout in seconds for log messages. Defaults to 1.0.
+            flush_interval_s: Positive interval (seconds) to pace flush cycles. Defaults to 1.0.
             emit_internal: If True, emit internal startup/shutdown logs. Defaults to False.
             shm_capacity_bytes: Shared memory ring buffer capacity in bytes. Defaults to 64MB.
             max_batch_messages: Max messages before forced flush. Defaults to 10000.

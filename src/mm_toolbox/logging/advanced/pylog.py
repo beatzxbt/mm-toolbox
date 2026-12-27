@@ -68,9 +68,14 @@ class PyLog(Struct):
 
 def format_log(log: PyLog, str_format: str) -> str:
     """Format owned bytes or zero-copy decoded fields with the event timestamp."""
+    asctime = (
+        "1970-01-01T00:00:00.000Z"
+        if log.timestamp_ns == 0
+        else time_iso8601(log.timestamp_ns / 1e9)
+    )
     return str_format % {
-        "asctime": time_iso8601(log.timestamp_ns / 1e9),
+        "asctime": asctime,
         "levelname": log.level.name,
-        "name": bytes(log.name).decode(),
-        "message": bytes(log.message).decode(),
+        "name": bytes(log.name).decode("utf-8", errors="replace"),
+        "message": bytes(log.message).decode("utf-8", errors="replace"),
     }

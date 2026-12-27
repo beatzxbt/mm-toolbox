@@ -7,6 +7,7 @@ cases including extreme values, boundary conditions, and numerical stability.
 
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, localcontext
 import math
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -381,9 +382,10 @@ class TestRounderArrayOperations:
         assert result_size[0] == 1.234
 
     def test_large_arrays(self):
-        """Given large arrays, When rounding called, Then correct results."""
+        """Given large arrays, When rounding called, Then values match scalar rounding."""
         rounder = Rounder(RounderConfig.default(0.01, 0.001))
-        large_array = np.random.uniform(1.0, 2.0, 1000)
+        rng = np.random.default_rng(42)
+        large_array = rng.uniform(1.0, 2.0, 1000)
 
         result_bids = rounder.bids(large_array)
         result_asks = rounder.asks(large_array)
@@ -395,22 +397,73 @@ class TestRounderArrayOperations:
         assert result_bids.dtype == np.float64
         assert result_asks.dtype == np.float64
         assert result_sizes.dtype == np.float64
+        assert np.all(result_bids <= large_array)
+        assert np.all(result_asks >= large_array)
+        assert np.all(result_sizes >= large_array)
+        np.testing.assert_array_equal(
+            result_bids, np.array([rounder.bid(v) for v in large_array])
+        )
+        np.testing.assert_array_equal(
+            result_asks, np.array([rounder.ask(v) for v in large_array])
+        )
+        np.testing.assert_array_equal(
+            result_sizes, np.array([rounder.size(v) for v in large_array])
+        )
 
-    def test_different_dtypes(self):
-        """Given different numpy dtypes, When rounding called, Then converts correctly."""
+    @pytest.mark.parametrize("dtype", [np.float32, np.int64, ">f8"])
+    def test_different_dtypes(self, dtype):
+        """Non-native float64 dtypes are rejected explicitly instead of misread."""
+        rounder = Rounder(RounderConfig.default(0.01, 0.001))
+        bad_arr = np.array([1.234, 1.231], dtype=dtype)
+        with pytest.raises(ValueError):
+            rounder.bids(cast(Any, bad_arr))
+        with pytest.raises(ValueError):
+            rounder.asks(cast(Any, bad_arr))
+        with pytest.raises(ValueError):
+            rounder.sizes(cast(Any, bad_arr))
+
+    def test_readonly_strided_and_reversed_arrays(self):
+        """Read-only, strided, and reversed float64 arrays round accurately."""
+        rounder = Rounder(RounderConfig.default(0.01, 0.001))
+        base = np.array([1.234, 2.345, 3.456, 4.567, 5.678], dtype=np.float64)
+        base.flags.writeable = False
+
+        for view in (base, base[::2], base[::-1]):
+            np.testing.assert_array_equal(
+                rounder.bids(view), np.array([rounder.bid(v) for v in view])
+            )
+            np.testing.assert_array_equal(
+                rounder.asks(view), np.array([rounder.ask(v) for v in view])
+            )
+            np.testing.assert_array_equal(
+                rounder.sizes(view), np.array([rounder.size(v) for v in view])
+            )
+
+    def test_none_and_invalid_dimensions_rejected(self):
+        """None inputs raise TypeError and non-1D arrays raise ValueError."""
         rounder = Rounder(RounderConfig.default(0.01, 0.001))
 
-        # The Cython implementation expects double precision, so we test conversion
-        prices_float32 = np.array([1.234, 1.231], dtype=np.float32)
-        prices_float64 = np.array([1.234, 1.231], dtype=np.float64)
+        for method in (rounder.bids, rounder.asks, rounder.sizes):
+            with pytest.raises(TypeError):
+                method(cast(Any, None))
+            with pytest.raises(ValueError):
+                method(np.array(1.234, dtype=np.float64))
+            with pytest.raises(ValueError):
+                method(np.array([[1.234, 1.235]], dtype=np.float64))
 
-        # Convert float32 to float64 before passing to Cython methods
-        result_32 = rounder.bids(prices_float32.astype(np.float64))
-        result_64 = rounder.bids(prices_float64)
+    @pytest.mark.parametrize("invalid_cfg", [None, {}, object()])
+    def test_rounder_constructor_rejects_wrong_config_type(self, invalid_cfg):
+        """Rounder constructor validates RounderConfig type and raises TypeError."""
+        with pytest.raises(TypeError, match="config must be RounderConfig"):
+            Rounder(cast(RounderConfig, invalid_cfg))
 
-        assert result_32.dtype == np.float64
-        assert result_64.dtype == np.float64
-        np.testing.assert_allclose(result_32, result_64, rtol=0, atol=1e-12)
+    def test_rounder_positional_config_and_attribute(self):
+        """RounderConfig supports positional arguments and Rounder exposes config."""
+        cfg = RounderConfig(0.01, 0.001, True, True, True)
+        rounder = Rounder(cfg)
+        assert rounder.config == cfg
+        assert rounder.tick_size == 0.01
+        assert rounder.lot_size == 0.001
 
     def test_scalar_array_consistency(self):
         """Given same data via scalar and array APIs, When rounded, Then consistent results."""
@@ -508,13 +561,57 @@ class TestRounderEdgeCases:
         assert result1 == result2
         assert result2 == result3
 
-        # Test with more reasonable tick sizes for numerical stability
+        # Test with 1e-6 tick size: 1.00001 is an exact grid point (1_000_010 ticks)
         medium_rounder = Rounder(RounderConfig.default(1e-6, 1e-6))
-        medium_price = 1.0 + 1e-5
-        result = medium_rounder.bid(medium_price)
-        # With 1e-6 tick size, 1.00001 should round down to 1.00001 (10 ticks
-        # up from 1.0)
-        assert result == pytest.approx(1.00001, abs=1e-6)
+        medium_price = 1.00001
+        assert medium_rounder.bid(medium_price) == 1.00001
+        assert medium_rounder.ask(medium_price) == 1.00001
+        assert medium_rounder.bid(math.nextafter(medium_price, -math.inf)) == 1.000009
+        assert medium_rounder.ask(math.nextafter(medium_price, math.inf)) == 1.000011
+
+    def test_negative_zero_canonicalization(self):
+        """Zero results always have positive sign (+0.0), never -0.0."""
+        rounder = Rounder(RounderConfig.default(0.01, 0.001))
+        for res in (
+            rounder.bid(-0.0),
+            rounder.ask(-0.0),
+            rounder.size(-0.0),
+            rounder.ask(-0.005),
+            rounder.size(-0.0005),
+            rounder.bids(np.array([-0.0]))[0],
+            rounder.asks(np.array([-0.0, -0.005]))[1],
+            rounder.sizes(np.array([-0.0, -0.0005]))[1],
+        ):
+            assert res == 0.0
+            assert math.copysign(1.0, res) == 1.0
+
+    def test_exact_2_to_52_tick_boundary(self):
+        """Values up to 2**52 - 1 ticks succeed; 2**52 ticks raise ValueError."""
+        rounder = Rounder(RounderConfig.default(1.0, 1.0))
+        max_ticks = float((1 << 52) - 1)
+        overflow_ticks = float(1 << 52)
+
+        assert rounder.bid(max_ticks) == max_ticks
+        assert rounder.ask(max_ticks) == max_ticks
+        assert rounder.bid(-max_ticks) == -max_ticks
+        assert rounder.ask(-max_ticks) == -max_ticks
+
+        for bad in (overflow_ticks, -overflow_ticks):
+            with pytest.raises(ValueError, match="2\\*\\*52"):
+                rounder.bid(bad)
+            with pytest.raises(ValueError, match="2\\*\\*52"):
+                rounder.ask(bad)
+
+    @pytest.mark.parametrize(
+        "subnormal_step",
+        [1e-309, 1e-320, 5e-324, math.nextafter(1e-308, 0.0)],
+    )
+    def test_unsupported_subnormal_tick_sizes_rejected(self, subnormal_step: float):
+        """Subnormal steps below 1e-308 are rejected explicitly."""
+        with pytest.raises(ValueError, match="power of ten"):
+            RounderConfig.default(subnormal_step, 0.01)
+        with pytest.raises(ValueError, match="power of ten"):
+            RounderConfig.default(0.01, subnormal_step)
 
     def test_memory_efficiency(self):
         """Given array operations, When executed, Then doesn't modify input."""
@@ -589,13 +686,50 @@ class TestRounderEdgeCases:
         assert rounder.asks(array).tolist() == expected_up
         assert rounder.sizes(array).tolist() == expected_up
 
-    @pytest.mark.parametrize("exponent", [-308, -100, -15, 15, 100, 308])
-    def test_supported_extreme_grid_points(self, exponent):
-        """A canonical finite increment is stable even at extreme exponents."""
-        step = float(f"1e{exponent}")
-        rounder = Rounder(RounderConfig.default(step, step))
-        assert rounder.bid(step) == step
-        assert rounder.ask(step) == step
+    def test_supported_extreme_grid_points(self):
+        """All 617 supported exponents [-308, 308] preserve exact Decimal grid points."""
+        # Spot-check regression points where |exp| >= 23 previously double-rounded.
+        assert Rounder(RounderConfig.default(1e-23, 1e-23)).bid(1e-23) == 1e-23
+        assert Rounder(RounderConfig.default(1e-25, 1e-25)).ask(1e-25) == 1e-25
+        assert Rounder(RounderConfig.default(1e-308, 1e-308)).ask(3e-308) == 3e-308
+        assert Rounder(RounderConfig.default(1e23, 1e23)).ask(3e23) == 3e23
+
+        with localcontext() as context:
+            context.prec = 400
+            for exponent in range(-308, 309):
+                step = float(f"1e{exponent}")
+                rounder = Rounder(RounderConfig.default(step, step))
+                quantum = Decimal(1).scaleb(exponent)
+                for tick in (-7, -3, -1, 0, 1, 3, 7):
+                    point = float(Decimal(tick).scaleb(exponent))
+                    if not math.isfinite(point):
+                        continue
+                    for val in (
+                        point,
+                        math.nextafter(point, -math.inf),
+                        math.nextafter(point, math.inf),
+                    ):
+                        if not math.isfinite(val):
+                            continue
+                        dec = Decimal(str(val))
+                        exp_down = float(
+                            (dec / quantum).to_integral_value(rounding=ROUND_FLOOR)
+                            * quantum
+                        )
+                        exp_up = float(
+                            (dec / quantum).to_integral_value(rounding=ROUND_CEILING)
+                            * quantum
+                        )
+                        if math.isfinite(exp_down):
+                            assert rounder.bid(val) == exp_down
+                        else:
+                            with pytest.raises(ValueError, match="finite float range"):
+                                rounder.bid(val)
+                        if math.isfinite(exp_up):
+                            assert rounder.ask(val) == exp_up
+                        else:
+                            with pytest.raises(ValueError, match="finite float range"):
+                                rounder.ask(val)
 
     @pytest.mark.parametrize("exponent", [-308, -100, -15, 15, 100, 308])
     def test_adjacent_representable_extreme_grid_values(self, exponent):

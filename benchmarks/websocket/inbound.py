@@ -535,13 +535,14 @@ class InboundCollector:
         self._had_instance_hash_check = False
         self._previous_instance_hash_check = None
         if receiver == "pool":
-            self._original_hash_check = client._is_seen_hash
+            original_hash_check = client._is_seen_hash
+            self._original_hash_check = original_hash_check
             self._had_instance_hash_check = "_is_seen_hash" in vars(client)
             if self._had_instance_hash_check:
                 self._previous_instance_hash_check = vars(client)["_is_seen_hash"]
 
             def _count_hash_check(payload: bytes) -> bool:
-                duplicate = self._original_hash_check(payload)
+                duplicate = original_hash_check(payload)
                 self.accounting.record_raw_frame(duplicate)
                 return duplicate
 

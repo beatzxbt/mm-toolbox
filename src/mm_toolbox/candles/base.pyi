@@ -5,8 +5,6 @@ from typing import Self, SupportsIndex
 
 from msgspec import Struct
 
-from mm_toolbox.ringbuffer.generic import GenericRingBuffer
-
 class Trade(Struct, frozen=True):
     """Immutable trade record; numeric validity is checked on ingestion."""
 
@@ -63,7 +61,6 @@ class BaseCandles:
     """Summarize individual trades into buckets of information."""
 
     latest_candle: Candle
-    _ringbuffer: GenericRingBuffer[Candle]
 
     def __init__(self, num_candles: int = 1000, store_trades: bool = True) -> None: ...
     def initialize(self, trades: list[Trade]) -> None: ...

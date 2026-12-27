@@ -43,13 +43,23 @@ class Orderbook:
             )
         if lot_size <= 0.0 or not isfinite(lot_size):
             raise ValueError(f"Invalid lot_size; expected finite >0 but got {lot_size}")
+        inv_tick_size = reciprocal(tick_size)
+        if not isfinite(inv_tick_size) or inv_tick_size <= 0.0:
+            raise ValueError(
+                f"Invalid tick_size; reciprocal must be finite >0 but got {tick_size}"
+            )
+        inv_lot_size = reciprocal(lot_size)
+        if not isfinite(inv_lot_size) or inv_lot_size <= 0.0:
+            raise ValueError(
+                f"Invalid lot_size; reciprocal must be finite >0 but got {lot_size}"
+            )
         if size <= 0:
             raise ValueError(f"Invalid size; expected >0 but got {size}")
 
         self._tick_size = tick_size
         self._lot_size = lot_size
-        self._inv_tick_size = reciprocal(tick_size)
-        self._inv_lot_size = reciprocal(lot_size)
+        self._inv_tick_size = inv_tick_size
+        self._inv_lot_size = inv_lot_size
         self._size = size
         self._trust_input_precision = trust_input_precision
 
@@ -67,14 +77,17 @@ class Orderbook:
         self._is_initialized = False
         self._is_populated = False
 
-        if initial_bids is not None and initial_asks is not None:
-            self.consume_snapshot(asks=initial_asks, bids=initial_bids)
+        if initial_bids is not None or initial_asks is not None:
+            self.consume_snapshot(
+                asks=initial_asks if initial_asks is not None else [],
+                bids=initial_bids if initial_bids is not None else [],
+            )
 
     def is_initialized(self) -> bool:
         """Check whether the orderbook has received at least one update.
 
         Returns:
-            bool: True after the first snapshot or delta is consumed.
+            bool: True after the first snapshot or BBO is consumed.
 
         """
         return self._is_initialized
@@ -304,6 +317,8 @@ class Orderbook:
         batch. Crossed levels are removed only after both sides are applied.
 
         """
+        if not self._is_initialized:
+            return
         normalized_asks = self._normalize_side(asks)
         normalized_bids = self._normalize_side(bids)
         if self._is_populated:
@@ -568,8 +583,7 @@ class Orderbook:
         """
         self._ensure_bbo_available()
         spread_ticks = self._best_ask_ticks - self._best_bid_ticks
-        tick_size = self._tick_size
-        return spread_ticks * tick_size
+        return price_from_ticks(spread_ticks, self._tick_size)
 
     def get_mid_price(self) -> float:
         """Return the simple mid price, floored to a whole price tick.
@@ -583,8 +597,7 @@ class Orderbook:
         """
         self._ensure_bbo_available()
         mid_ticks = (self._best_ask_ticks + self._best_bid_ticks) // 2
-        tick_size = self._tick_size
-        return mid_ticks * tick_size
+        return price_from_ticks(mid_ticks, self._tick_size)
 
     def get_wmid_price(self) -> float:
         """Return the lot-weighted mid price.
@@ -647,12 +660,14 @@ class Orderbook:
         best_bid_ticks = self._best_bid_ticks
         tick_size = self._tick_size
 
-        if size <= 0.0:
-            mid_ticks = (best_ask_ticks + best_bid_ticks) // 2
-            return mid_ticks * tick_size
+        if not isfinite(size):
+            raise ValueError("Invalid size; expected a finite value")
 
         mid_ticks = (best_ask_ticks + best_bid_ticks) // 2
-        mid_price = mid_ticks * tick_size
+        mid_price = price_from_ticks(mid_ticks, tick_size)
+        if size <= 0.0:
+            return mid_price
+
         depth_needed = required_lots(
             size,
             self._lot_size,
@@ -660,7 +675,11 @@ class Orderbook:
             1.0 if is_base_currency else tick_size,
         )
         if not is_base_currency:
+            if mid_ticks == 0 or mid_price == 0.0:
+                raise ValueError("Cannot convert quote size with zero anchor price")
             size = size / mid_price
+            if size == 0.0:
+                return mid_price
 
         remaining = size
         remaining_lots = depth_needed
@@ -716,6 +735,8 @@ class Orderbook:
 
         """
         self._ensure_bbo_available()
+        if not isfinite(size):
+            raise ValueError("Invalid size; expected a finite value")
         if size <= 0.0:
             return 0.0
 
@@ -753,10 +774,10 @@ class Orderbook:
             is_base_currency: If True return base size, else quote notional.
         """
         self._ensure_bbo_available()
-        if impact_bps <= 0.0:
-            return 0.0
         if not isfinite(impact_bps):
             raise ValueError("Invalid impact_bps; expected a finite value")
+        if impact_bps <= 0.0:
+            return 0.0
 
         asks = self._asks
         bids = self._bids

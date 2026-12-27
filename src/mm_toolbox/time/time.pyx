@@ -2,6 +2,8 @@
 # distutils: sources = src/mm_toolbox/time/ctime_impl.c
 # distutils: include_dirs = src/mm_toolbox/time
 
+from datetime import timezone
+
 import ciso8601
 from libc.stdint cimport int64_t as i64
 from libc.stddef cimport size_t
@@ -132,13 +134,18 @@ cpdef i64 time_monotonic_ns():
 cpdef double iso8601_to_unix(str timestamp):
     """Convert an ISO 8601 formatted timestamp to a Unix timestamp.
 
+    Naive timestamps (without timezone offset) are interpreted as UTC.
+
     Args:
         timestamp: ISO 8601 formatted string.
 
     Returns:
         Unix timestamp as a double.
     """
-    return ciso8601.parse_datetime(timestamp).timestamp()
+    dt = ciso8601.parse_datetime(timestamp)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
 
 cpdef str time_iso8601(double timestamp = 0.0):
     """Return an ISO 8601 formatted timestamp.

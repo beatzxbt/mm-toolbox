@@ -35,6 +35,14 @@ DEF DEFAULT_LEVELS = 64
 # =============================================================================
 # Helper Functions
 # =============================================================================
+cdef OrderbookLevels _empty_levels():
+    """Return a zeroed OrderbookLevels struct without heap allocation."""
+    cdef OrderbookLevels levels
+    levels.num_levels = 0
+    levels.levels = NULL
+    return levels
+
+
 cdef OrderbookLevels _alloc_levels(u64 count):
     """Allocate an OrderbookLevels struct with given capacity.
 
@@ -44,6 +52,8 @@ cdef OrderbookLevels _alloc_levels(u64 count):
     Returns:
         OrderbookLevels with allocated array and num_levels set.
     """
+    if count == 0:
+        return _empty_levels()
     cdef OrderbookLevel* arr = <OrderbookLevel*>malloc(count * sizeof(OrderbookLevel))
     cdef OrderbookLevels levels
     levels.num_levels = count
@@ -319,29 +329,19 @@ def test_core_init_zero_levels():
 
 
 def test_core_init_single_level():
-    """Test single level capacity works."""
-    cdef CoreAdvancedOrderbook core = _create_core(num_levels=64)
-    
-    cdef double bid_prices[1]
-    cdef double bid_sizes[1]
-    cdef double ask_prices[1]
-    cdef double ask_sizes[1]
-    
-    bid_prices[0] = 100.00
-    bid_sizes[0] = 1.0
-    ask_prices[0] = 100.01
-    ask_sizes[0] = 1.0
-    
-    cdef OrderbookLevels bids = _make_levels(bid_prices, bid_sizes, 1, TICK_SIZE, LOT_SIZE)
-    cdef OrderbookLevels asks = _make_levels(ask_prices, ask_sizes, 1, TICK_SIZE, LOT_SIZE)
-    
-    core.consume_snapshot(asks, bids)
-    
-    cdef double mid = core.get_mid_price()
-    assert _approx_eq(mid, 100.00)  # Integer tick arithmetic: (10000 + 10001) // 2 * 0.01
-    
-    _free_levels(&bids)
-    _free_levels(&asks)
+    """Test num_levels below minimum 4 raises ValueError and num_levels=4 succeeds."""
+    cdef bint raised
+    for bad_levels in (1, 2, 3):
+        raised = False
+        try:
+            _dummy = _create_core(num_levels=bad_levels)
+        except ValueError:
+            raised = True
+        assert raised, f"Expected ValueError for num_levels={bad_levels}"
+
+    cdef CoreAdvancedOrderbook core = _create_core(num_levels=4)
+    assert core.get_bids_data().max_levels == 4
+    assert core.get_asks_data().max_levels == 4
 
 
 def test_core_init_large_levels():
@@ -555,21 +555,28 @@ def test_core_snapshot_populates_ticks_and_lots():
 
 
 def test_core_snapshot_overwrites_ticks_and_lots():
-    """Snapshot normalization always derives entries from raw values."""
+    """Second snapshot completely overwrites prior internal ticks, lots, and norders."""
     cdef CoreAdvancedOrderbook core = _create_core()
+    _populate_standard_book(core)
 
     cdef OrderbookLevels bids = _alloc_levels(1)
     cdef OrderbookLevels asks = _alloc_levels(1)
 
-    bids.levels[0] = create_orderbook_level(100.00, 1.0, 1)
-    asks.levels[0] = create_orderbook_level(100.01, 1.0, 1)
+    bids.levels[0] = create_orderbook_level(250.50, 4.25, 11)
+    asks.levels[0] = create_orderbook_level(250.75, 6.75, 13)
 
     core.consume_snapshot(asks, bids)
 
     cdef OrderbookLadderData* bids_view = core.get_bids_data()
     cdef OrderbookLadderData* asks_view = core.get_asks_data()
-    assert _entry_ticks(bids_view, 0) == 10000
-    assert _entry_ticks(asks_view, 0) == 10001
+    assert bids_view.num_levels == 1
+    assert asks_view.num_levels == 1
+    assert _entry_ticks(bids_view, 0) == 25050
+    assert c_ladder_at(bids_view, 0).lots == 4250
+    assert c_ladder_at(bids_view, 0).norders == 11
+    assert _entry_ticks(asks_view, 0) == 25075
+    assert c_ladder_at(asks_view, 0).lots == 6750
+    assert c_ladder_at(asks_view, 0).norders == 13
 
     _free_levels(&bids)
     _free_levels(&asks)
@@ -591,8 +598,7 @@ def test_core_delta_ask_consume_bbo_size():
     ask_sizes[0] = 5.0  # New size
     
     cdef OrderbookLevels delta_asks = _make_levels(ask_prices, ask_sizes, 1, TICK_SIZE, LOT_SIZE)
-    cdef OrderbookLevels delta_bids = _alloc_levels(0)
-    delta_bids.num_levels = 0
+    cdef OrderbookLevels delta_bids = _empty_levels()
     
     core.consume_deltas(delta_asks, delta_bids)
     
@@ -615,8 +621,7 @@ def test_core_delta_ask_delete_bbo():
     ask_sizes[0] = 0.0  # Delete marker
     
     cdef OrderbookLevels delta_asks = _make_levels(ask_prices, ask_sizes, 1, TICK_SIZE, LOT_SIZE)
-    cdef OrderbookLevels delta_bids = _alloc_levels(0)
-    delta_bids.num_levels = 0
+    cdef OrderbookLevels delta_bids = _empty_levels()
     
     core.consume_deltas(delta_asks, delta_bids)
     
@@ -628,28 +633,29 @@ def test_core_delta_ask_delete_bbo():
 
 
 def test_core_delta_ask_insert_new_bbo():
-    """Test inserting new BBO ask with lower tick."""
+    """Test inserting new BBO ask with lower tick inside the spread."""
     cdef CoreAdvancedOrderbook core = _create_core()
-    _populate_standard_book(core)
+    _populate_wide_spread_book(core)
     
-    # Insert new BBO at 100.005 (lower than 100.01)
+    # Insert new BBO at 100.02 (between best bid 100.00 and old best ask 100.03)
     cdef double ask_prices[1]
     cdef double ask_sizes[1]
-    ask_prices[0] = 100.005
+    ask_prices[0] = 100.02
     ask_sizes[0] = 1.0
     
     cdef OrderbookLevels delta_asks = _make_levels(ask_prices, ask_sizes, 1, TICK_SIZE, LOT_SIZE)
-    cdef OrderbookLevels delta_bids = _alloc_levels(0)
-    delta_bids.num_levels = 0
+    cdef OrderbookLevels delta_bids = _empty_levels()
     
     core.consume_deltas(delta_asks, delta_bids)
     
     cdef OrderbookLadderData* asks = core.get_asks_data()
     cdef OrderbookLadderData* bids = core.get_bids_data()
-    # Ask at 100.00 (10000 ticks) should be new BBO
-    assert _entry_ticks(asks, 0) == 10000
-    # Overlapping bid at 100.00 should be removed
-    assert bids.num_levels == 0 or _entry_ticks(bids, 0) < 10000
+    assert asks.num_levels == 4
+    assert _entry_ticks(asks, 0) == 10002
+    assert _entry_size(asks, 0) == 1.0
+    assert _entry_ticks(asks, 1) == 10003
+    assert bids.num_levels == 3
+    assert _entry_ticks(bids, 0) == 10000
     
     _free_levels(&delta_asks)
 
@@ -660,51 +666,64 @@ def test_core_delta_ask_insert_new_bbo_removes_overlapping_bids():
     _populate_standard_book(core)
     
     # Initial: best bid = 100.00, best ask = 100.01
-    # Insert ask at 99.99 (crosses into bids)
+    # Insert ask at 99.99 (crosses bids 100.00 and 99.99)
     cdef double ask_prices[1]
     cdef double ask_sizes[1]
     ask_prices[0] = 99.99  # Below best bid
     ask_sizes[0] = 1.0
     
     cdef OrderbookLevels delta_asks = _make_levels(ask_prices, ask_sizes, 1, TICK_SIZE, LOT_SIZE)
-    cdef OrderbookLevels delta_bids = _alloc_levels(0)
-    delta_bids.num_levels = 0
+    cdef OrderbookLevels delta_bids = _empty_levels()
     
     core.consume_deltas(delta_asks, delta_bids)
     
     cdef OrderbookLadderData* asks = core.get_asks_data()
     cdef OrderbookLadderData* bids = core.get_bids_data()
     
-    # New ask should be BBO
-    assert _approx_eq(_entry_price(asks, 0), 99.99)
-    # Overlapping bids should be removed
-    assert bids.num_levels < 3
-    assert _entry_ticks(bids, 0) < 9999
+    assert asks.num_levels == 4
+    assert _entry_ticks(asks, 0) == 9999
+    assert bids.num_levels == 1
+    assert _entry_ticks(bids, 0) == 9998
     
     _free_levels(&delta_asks)
 
 
 def test_core_delta_ask_insert_middle():
-    """Test inserting ask between existing levels."""
+    """Test inserting ask into a tick gap between existing levels."""
     cdef CoreAdvancedOrderbook core = _create_core()
-    _populate_standard_book(core)
-    
-    # Insert at 100.015 (between 100.01 and 100.02)
+    cdef double bid_prices[1]
+    cdef double bid_sizes[1]
+    cdef double snap_ask_prices[3]
+    cdef double snap_ask_sizes[3]
+    bid_prices[0] = 100.00; bid_sizes[0] = 1.0
+    snap_ask_prices[0] = 100.01; snap_ask_sizes[0] = 1.5
+    snap_ask_prices[1] = 100.03; snap_ask_sizes[1] = 2.5
+    snap_ask_prices[2] = 100.05; snap_ask_sizes[2] = 3.5
+
+    cdef OrderbookLevels snap_bids = _make_levels(bid_prices, bid_sizes, 1, TICK_SIZE, LOT_SIZE)
+    cdef OrderbookLevels snap_asks = _make_levels(snap_ask_prices, snap_ask_sizes, 3, TICK_SIZE, LOT_SIZE)
+    core.consume_snapshot(snap_asks, snap_bids)
+    _free_levels(&snap_bids)
+    _free_levels(&snap_asks)
+
+    # Insert at 100.02 (between 100.01 and 100.03)
     cdef double ask_prices[1]
     cdef double ask_sizes[1]
-    ask_prices[0] = 100.015
+    ask_prices[0] = 100.02
     ask_sizes[0] = 0.5
     
     cdef OrderbookLevels delta_asks = _make_levels(ask_prices, ask_sizes, 1, TICK_SIZE, LOT_SIZE)
-    cdef OrderbookLevels delta_bids = _alloc_levels(0)
-    delta_bids.num_levels = 0
+    cdef OrderbookLevels delta_bids = _empty_levels()
     
     core.consume_deltas(delta_asks, delta_bids)
     
     cdef OrderbookLadderData* asks = core.get_asks_data()
-    # Due to tick rounding, 100.015 / 0.01 = 10001.5 -> 10001 or 10002
-    # Check that we have more or same levels
-    assert asks.num_levels >= 3
+    assert asks.num_levels == 4
+    assert _entry_ticks(asks, 0) == 10001
+    assert _entry_ticks(asks, 1) == 10002
+    assert _approx_eq(_entry_size(asks, 1), 0.5)
+    assert _entry_ticks(asks, 2) == 10003
+    assert _entry_ticks(asks, 3) == 10005
     
     _free_levels(&delta_asks)
 
@@ -721,8 +740,7 @@ def test_core_delta_ask_update_middle():
     ask_sizes[0] = 10.0  # New size
     
     cdef OrderbookLevels delta_asks = _make_levels(ask_prices, ask_sizes, 1, TICK_SIZE, LOT_SIZE)
-    cdef OrderbookLevels delta_bids = _alloc_levels(0)
-    delta_bids.num_levels = 0
+    cdef OrderbookLevels delta_bids = _empty_levels()
     
     core.consume_deltas(delta_asks, delta_bids)
     
@@ -745,8 +763,7 @@ def test_core_delta_ask_delete_middle():
     ask_sizes[0] = 0.0  # Delete
     
     cdef OrderbookLevels delta_asks = _make_levels(ask_prices, ask_sizes, 1, TICK_SIZE, LOT_SIZE)
-    cdef OrderbookLevels delta_bids = _alloc_levels(0)
-    delta_bids.num_levels = 0
+    cdef OrderbookLevels delta_bids = _empty_levels()
     
     core.consume_deltas(delta_asks, delta_bids)
     
@@ -794,8 +811,7 @@ def test_core_delta_ask_beyond_worst_full_book():
         TICK_SIZE,
         LOT_SIZE,
     )
-    cdef OrderbookLevels delta_bids = _alloc_levels(0)
-    delta_bids.num_levels = 0
+    cdef OrderbookLevels delta_bids = _empty_levels()
 
     core.consume_deltas(delta_asks, delta_bids)
 
@@ -823,8 +839,7 @@ def test_core_delta_ask_delete_nonexistent():
     ask_sizes[0] = 0.0
     
     cdef OrderbookLevels delta_asks = _make_levels(ask_prices, ask_sizes, 1, TICK_SIZE, LOT_SIZE)
-    cdef OrderbookLevels delta_bids = _alloc_levels(0)
-    delta_bids.num_levels = 0
+    cdef OrderbookLevels delta_bids = _empty_levels()
     
     core.consume_deltas(delta_asks, delta_bids)
     
@@ -835,26 +850,30 @@ def test_core_delta_ask_delete_nonexistent():
 
 
 def test_core_delta_ask_multiple_sequential():
-    """Test processing multiple ask deltas in sequence."""
+    """Test processing multiple ask deltas (insert, delete, update) in one batch."""
     cdef CoreAdvancedOrderbook core = _create_core()
-    _populate_standard_book(core)
+    _populate_wide_spread_book(core)
     
-    # Multiple deltas: delete BBO, update second, insert new
+    # Multiple deltas: insert new BBO 100.02, delete old BBO 100.03, update 100.04
     cdef double ask_prices[3]
     cdef double ask_sizes[3]
-    ask_prices[0] = 100.005; ask_sizes[0] = 1.0 # New BBO
-    ask_prices[1] = 100.01; ask_sizes[1] = 0.0  # Delete BBO
-    ask_prices[2] = 100.02; ask_sizes[2] = 5.0  # Update
+    ask_prices[0] = 100.02; ask_sizes[0] = 1.0  # New BBO
+    ask_prices[1] = 100.03; ask_sizes[1] = 0.0  # Delete old BBO
+    ask_prices[2] = 100.04; ask_sizes[2] = 5.0  # Update
     
     cdef OrderbookLevels delta_asks = _make_levels(ask_prices, ask_sizes, 3, TICK_SIZE, LOT_SIZE)
-    cdef OrderbookLevels delta_bids = _alloc_levels(0)
-    delta_bids.num_levels = 0
+    cdef OrderbookLevels delta_bids = _empty_levels()
     
     core.consume_deltas(delta_asks, delta_bids)
     
-    # Book should be modified
     cdef OrderbookLadderData* asks = core.get_asks_data()
-    assert asks.num_levels >= 1
+    assert asks.num_levels == 3
+    assert _entry_ticks(asks, 0) == 10002
+    assert _approx_eq(_entry_size(asks, 0), 1.0)
+    assert _entry_ticks(asks, 1) == 10004
+    assert _approx_eq(_entry_size(asks, 1), 5.0)
+    assert _entry_ticks(asks, 2) == 10005
+    assert _approx_eq(_entry_size(asks, 2), 3.5)
     
     _free_levels(&delta_asks)
 
@@ -874,8 +893,7 @@ def test_core_delta_bid_consume_bbo_size():
     bid_sizes[0] = 5.0
     
     cdef OrderbookLevels delta_bids = _make_levels(bid_prices, bid_sizes, 1, TICK_SIZE, LOT_SIZE)
-    cdef OrderbookLevels delta_asks = _alloc_levels(0)
-    delta_asks.num_levels = 0
+    cdef OrderbookLevels delta_asks = _empty_levels()
     
     core.consume_deltas(delta_asks, delta_bids)
     
@@ -896,8 +914,7 @@ def test_core_delta_bid_delete_bbo():
     bid_sizes[0] = 0.0
     
     cdef OrderbookLevels delta_bids = _make_levels(bid_prices, bid_sizes, 1, TICK_SIZE, LOT_SIZE)
-    cdef OrderbookLevels delta_asks = _alloc_levels(0)
-    delta_asks.num_levels = 0
+    cdef OrderbookLevels delta_asks = _empty_levels()
     
     core.consume_deltas(delta_asks, delta_bids)
     
@@ -909,24 +926,27 @@ def test_core_delta_bid_delete_bbo():
 
 
 def test_core_delta_bid_insert_new_bbo():
-    """Test inserting new BBO bid with higher tick."""
+    """Test inserting new BBO bid with higher tick inside the spread."""
     cdef CoreAdvancedOrderbook core = _create_core()
-    _populate_standard_book(core)
+    _populate_wide_spread_book(core)
     
     cdef double bid_prices[1]
     cdef double bid_sizes[1]
-    bid_prices[0] = 100.005  # Higher than 100.00
-    bid_sizes[0] = 1.0
+    bid_prices[0] = 100.01  # Higher than 100.00, below ask 100.03
+    bid_sizes[0] = 1.5
     
     cdef OrderbookLevels delta_bids = _make_levels(bid_prices, bid_sizes, 1, TICK_SIZE, LOT_SIZE)
-    cdef OrderbookLevels delta_asks = _alloc_levels(0)
-    delta_asks.num_levels = 0
+    cdef OrderbookLevels delta_asks = _empty_levels()
     
     core.consume_deltas(delta_asks, delta_bids)
     
-    # Book modified - exact result depends on tick rounding
     cdef OrderbookLadderData* bids = core.get_bids_data()
-    assert bids.num_levels >= 3
+    cdef OrderbookLadderData* asks = core.get_asks_data()
+    assert bids.num_levels == 4
+    assert _entry_ticks(bids, 0) == 10001
+    assert _approx_eq(_entry_size(bids, 0), 1.5)
+    assert _entry_ticks(bids, 1) == 10000
+    assert asks.num_levels == 3
     
     _free_levels(&delta_bids)
 
@@ -936,25 +956,24 @@ def test_core_delta_bid_insert_new_bbo_removes_overlapping_asks():
     cdef CoreAdvancedOrderbook core = _create_core()
     _populate_standard_book(core)
     
-    # Insert bid at 100.02 (above best ask 100.01)
+    # Insert bid at 100.02 (above best ask 100.01 and equal to 100.02)
     cdef double bid_prices[1]
     cdef double bid_sizes[1]
     bid_prices[0] = 100.02
     bid_sizes[0] = 1.0
     
     cdef OrderbookLevels delta_bids = _make_levels(bid_prices, bid_sizes, 1, TICK_SIZE, LOT_SIZE)
-    cdef OrderbookLevels delta_asks = _alloc_levels(0)
-    delta_asks.num_levels = 0
+    cdef OrderbookLevels delta_asks = _empty_levels()
     
     core.consume_deltas(delta_asks, delta_bids)
     
     cdef OrderbookLadderData* bids = core.get_bids_data()
     cdef OrderbookLadderData* asks = core.get_asks_data()
     
-    assert _entry_price(bids, 0) == 100.02
-    # Overlapping asks removed
-    assert asks.num_levels < 3
-    assert _entry_ticks(asks, 0) > 10002
+    assert bids.num_levels == 4
+    assert _entry_ticks(bids, 0) == 10002
+    assert asks.num_levels == 1
+    assert _entry_ticks(asks, 0) == 10003
     
     _free_levels(&delta_bids)
 
@@ -970,8 +989,7 @@ def test_core_delta_bid_update_middle():
     bid_sizes[0] = 10.0
     
     cdef OrderbookLevels delta_bids = _make_levels(bid_prices, bid_sizes, 1, TICK_SIZE, LOT_SIZE)
-    cdef OrderbookLevels delta_asks = _alloc_levels(0)
-    delta_asks.num_levels = 0
+    cdef OrderbookLevels delta_asks = _empty_levels()
     
     core.consume_deltas(delta_asks, delta_bids)
     
@@ -992,8 +1010,7 @@ def test_core_delta_bid_delete_middle():
     bid_sizes[0] = 0.0
     
     cdef OrderbookLevels delta_bids = _make_levels(bid_prices, bid_sizes, 1, TICK_SIZE, LOT_SIZE)
-    cdef OrderbookLevels delta_asks = _alloc_levels(0)
-    delta_asks.num_levels = 0
+    cdef OrderbookLevels delta_asks = _empty_levels()
     
     core.consume_deltas(delta_asks, delta_bids)
     
@@ -1044,10 +1061,8 @@ def test_core_delta_empty_arrays():
     cdef OrderbookLadderData* asks_before = core.get_asks_data()
     cdef u64 ask_count = asks_before.num_levels
     
-    cdef OrderbookLevels delta_asks = _alloc_levels(0)
-    delta_asks.num_levels = 0
-    cdef OrderbookLevels delta_bids = _alloc_levels(0)
-    delta_bids.num_levels = 0
+    cdef OrderbookLevels delta_asks = _empty_levels()
+    cdef OrderbookLevels delta_bids = _empty_levels()
     
     core.consume_deltas(delta_asks, delta_bids)
     
@@ -1056,9 +1071,9 @@ def test_core_delta_empty_arrays():
 
 
 def test_core_delta_on_empty_book():
-    """Test deltas on empty book return early."""
+    """Test deltas on uninitialized book return early without populating either side."""
     cdef CoreAdvancedOrderbook core = _create_core()
-    # Don't populate - book is empty
+    # Don't populate - book is uninitialized
     
     cdef double ask_prices[1]
     cdef double ask_sizes[1]
@@ -1066,39 +1081,45 @@ def test_core_delta_on_empty_book():
     ask_sizes[0] = 1.0
     
     cdef OrderbookLevels delta_asks = _make_levels(ask_prices, ask_sizes, 1, TICK_SIZE, LOT_SIZE)
-    cdef OrderbookLevels delta_bids = _alloc_levels(0)
-    delta_bids.num_levels = 0
+    cdef OrderbookLevels delta_bids = _empty_levels()
     
-    # Should not crash, just return early
     core.consume_deltas(delta_asks, delta_bids)
     
+    assert core.get_asks_data().num_levels == 0
+    assert core.get_bids_data().num_levels == 0
     _free_levels(&delta_asks)
 
 
 def test_core_delta_deplete_entire_side():
-    """Test deleting levels decreases the count."""
+    """Test deleting all levels on ask side empties the side completely."""
     cdef CoreAdvancedOrderbook core = _create_core()
     _populate_standard_book(core)
     
     cdef OrderbookLadderData* asks_before = core.get_asks_data()
-    cdef u64 initial_count = asks_before.num_levels
-    assert initial_count == 3
+    assert asks_before.num_levels == 3
     
-    # Delete first two asks
-    cdef double ask_prices[2]
-    cdef double ask_sizes[2]
+    # Delete all three asks
+    cdef double ask_prices[3]
+    cdef double ask_sizes[3]
     ask_prices[0] = 100.01; ask_sizes[0] = 0.0
     ask_prices[1] = 100.02; ask_sizes[1] = 0.0
+    ask_prices[2] = 100.03; ask_sizes[2] = 0.0
     
-    cdef OrderbookLevels delta_asks = _make_levels(ask_prices, ask_sizes, 2, TICK_SIZE, LOT_SIZE)
-    cdef OrderbookLevels delta_bids = _alloc_levels(0)
-    delta_bids.num_levels = 0
+    cdef OrderbookLevels delta_asks = _make_levels(ask_prices, ask_sizes, 3, TICK_SIZE, LOT_SIZE)
+    cdef OrderbookLevels delta_bids = _empty_levels()
     
     core.consume_deltas(delta_asks, delta_bids)
     
     cdef OrderbookLadderData* asks = core.get_asks_data()
-    # At least one level should remain (100.03)
-    assert asks.num_levels < initial_count
+    cdef OrderbookLadderData* bids = core.get_bids_data()
+    assert asks.num_levels == 0
+    assert bids.num_levels == 3
+    cdef bint raised = False
+    try:
+        core.get_mid_price()
+    except RuntimeError:
+        raised = True
+    assert raised, "Expected RuntimeError when ask side is depleted"
     
     _free_levels(&delta_asks)
 
@@ -1202,7 +1223,7 @@ def test_core_bbo_insert_tighter_ask():
     _populate_wide_spread_book(core)
     
     cdef OrderbookLevel tighter_ask = _make_raw_level(
-        100.02, 1.0, TICK_SIZE, LOT_SIZE, 1  # Better than 100.03
+        100.02, 4.0, TICK_SIZE, LOT_SIZE, 3  # Better than 100.03
     )
     cdef OrderbookLevel same_bid = _make_raw_level(
         100.00, 1.0, TICK_SIZE, LOT_SIZE, 1
@@ -1211,26 +1232,33 @@ def test_core_bbo_insert_tighter_ask():
     core.consume_bbo(tighter_ask, same_bid)
     
     cdef OrderbookLadderData* asks = core.get_asks_data()
-    # New ask should be at front (tick 10000 or 10001 depending on rounding)
-    assert asks.num_levels >= 3
+    assert asks.num_levels == 4
+    assert _entry_ticks(asks, 0) == 10002
+    assert _approx_eq(_entry_size(asks, 0), 4.0)
+    assert c_ladder_at(asks, 0).norders == 3
+    assert _entry_ticks(asks, 1) == 10003
 
 
 def test_core_bbo_insert_tighter_bid():
     """Test inserting tighter (better) bid."""
     cdef CoreAdvancedOrderbook core = _create_core()
-    _populate_standard_book(core)
+    _populate_wide_spread_book(core)
     
     cdef OrderbookLevel same_ask = _make_raw_level(
-        100.01, 1.0, TICK_SIZE, LOT_SIZE, 1
+        100.03, 1.5, TICK_SIZE, LOT_SIZE, 1
     )
     cdef OrderbookLevel tighter_bid = _make_raw_level(
-        100.005, 1.0, TICK_SIZE, LOT_SIZE, 1  # Better than 100.00
+        100.01, 4.0, TICK_SIZE, LOT_SIZE, 3  # Better than 100.00
     )
     
     core.consume_bbo(same_ask, tighter_bid)
     
     cdef OrderbookLadderData* bids = core.get_bids_data()
-    assert bids.num_levels >= 3
+    assert bids.num_levels == 4
+    assert _entry_ticks(bids, 0) == 10001
+    assert _approx_eq(_entry_size(bids, 0), 4.0)
+    assert c_ladder_at(bids, 0).norders == 3
+    assert _entry_ticks(bids, 1) == 10000
 
 
 def test_core_bbo_crossed_input_raises():
@@ -1240,10 +1268,10 @@ def test_core_bbo_crossed_input_raises():
     
     # Bid at 100.02 crosses ask at 100.01
     cdef OrderbookLevel same_ask = _make_raw_level(
-        100.01, 1.0, TICK_SIZE, LOT_SIZE, 1
+        100.01, 9.0, TICK_SIZE, LOT_SIZE, 9
     )
     cdef OrderbookLevel crossing_bid = _make_raw_level(
-        100.02, 1.0, TICK_SIZE, LOT_SIZE, 1
+        100.02, 8.0, TICK_SIZE, LOT_SIZE, 8
     )
 
     try:
@@ -1252,26 +1280,41 @@ def test_core_bbo_crossed_input_raises():
     except ValueError:
         pass
 
+    cdef OrderbookLadderData* asks = core.get_asks_data()
+    cdef OrderbookLadderData* bids = core.get_bids_data()
+    assert asks.num_levels == 3
+    assert bids.num_levels == 3
+    assert _entry_ticks(asks, 0) == 10001
+    assert _approx_eq(_entry_size(asks, 0), 1.5)
+    assert _entry_ticks(bids, 0) == 10000
+    assert _approx_eq(_entry_size(bids, 0), 1.0)
+
 
 def test_core_bbo_on_empty_book():
-    """Test BBO on empty book returns early."""
+    """Test BBO on empty book populates both sides and initializes the book."""
     cdef CoreAdvancedOrderbook core = _create_core()
     # Don't populate
     
     cdef OrderbookLevel ask = _make_raw_level(
-        100.01, 1.0, TICK_SIZE, LOT_SIZE, 1
+        100.01, 2.5, TICK_SIZE, LOT_SIZE, 3
     )
     cdef OrderbookLevel bid = _make_raw_level(
-        100.00, 1.0, TICK_SIZE, LOT_SIZE, 1
+        100.00, 1.5, TICK_SIZE, LOT_SIZE, 2
     )
     
     core.consume_bbo(ask, bid)
     
-    # consume_bbo on empty book returns early - book should still be empty
     cdef OrderbookLadderData* bids = core.get_bids_data()
     cdef OrderbookLadderData* asks = core.get_asks_data()
-    assert bids.num_levels == 0
-    assert asks.num_levels == 0
+    assert bids.num_levels == 1
+    assert asks.num_levels == 1
+    assert _entry_ticks(bids, 0) == 10000
+    assert _approx_eq(_entry_size(bids, 0), 1.5)
+    assert c_ladder_at(bids, 0).norders == 2
+    assert _entry_ticks(asks, 0) == 10001
+    assert _approx_eq(_entry_size(asks, 0), 2.5)
+    assert c_ladder_at(asks, 0).norders == 3
+    assert _approx_eq(core.get_mid_price(), 100.00)
 
 
 def test_core_bbo_populates_ticks_and_lots():
@@ -1435,7 +1478,7 @@ def test_core_wmid_equal_volumes():
     
     cdef double wmid = core.get_wmid_price()
     cdef double mid = core.get_mid_price()
-    assert _approx_eq(wmid, mid, tol=0.001)
+    assert _approx_eq(wmid, mid)
     
     _free_levels(&bids)
     _free_levels(&asks)
@@ -1462,8 +1505,9 @@ def test_core_wmid_bid_heavy():
     
     cdef double wmid = core.get_wmid_price()
     cdef double mid = core.get_mid_price()
-    # WMID formula weights by same-side lots, so bid-heavy skews toward bid (lower)
-    assert wmid < mid  # Bid-heavy should skew toward bid price
+    # (10000 * 10000 + 10010 * 1000) // 11000 = 10000 -> 100.00 < mid (100.05)
+    assert _approx_eq(wmid, 100.00)
+    assert wmid < mid
     
     _free_levels(&bids)
     _free_levels(&asks)
@@ -1508,17 +1552,17 @@ def test_core_vwmp_small_size():
     _populate_standard_book(core)
     
     cdef double vwmp = core.get_volume_weighted_mid_price(0.5, True)
-    # Should be close to mid, slightly worse
-    assert vwmp > 0
+    # Buy VWAP 100.01 and sell VWAP 100.00 -> midpoint 100.005
+    assert _approx_eq(vwmp, 100.005)
 
 
 def test_core_vwmp_exceeds_liquidity():
-    """Test VWMP with huge size returns infinity."""
+    """Test VWMP with huge size returns positive infinity."""
     cdef CoreAdvancedOrderbook core = _create_core()
     _populate_standard_book(core)
     
     cdef double vwmp = core.get_volume_weighted_mid_price(1e9, True)
-    assert isinf(vwmp)
+    assert isinf(vwmp) and vwmp > 0.0
 
 
 def test_core_raw_snapshot_and_deltas_resolve_duplicate_ticks():
@@ -1673,12 +1717,12 @@ def test_core_impact_buy_multi_level():
 
 
 def test_core_impact_exceeds_liquidity():
-    """Test impact exceeding liquidity returns infinity."""
+    """Test impact exceeding liquidity returns positive infinity."""
     cdef CoreAdvancedOrderbook core = _create_core()
     _populate_standard_book(core)
     
     cdef double impact = core.get_price_impact(1e9, True, True)
-    assert impact > 1e10
+    assert isinf(impact) and impact > 0.0
 
 
 def test_core_impact_empty_raises():
@@ -1866,8 +1910,7 @@ def test_core_views_reflect_mutations():
     ask_sizes[0] = 0.0
     
     cdef OrderbookLevels delta_asks = _make_levels(ask_prices, ask_sizes, 1, TICK_SIZE, LOT_SIZE)
-    cdef OrderbookLevels delta_bids = _alloc_levels(0)
-    delta_bids.num_levels = 0
+    cdef OrderbookLevels delta_bids = _empty_levels()
     
     core.consume_deltas(delta_asks, delta_bids)
     
@@ -1884,18 +1927,17 @@ def test_core_views_reflect_mutations():
 def test_core_rapid_insert_delete():
     """Test rapid insert/delete cycles at BBO."""
     cdef CoreAdvancedOrderbook core = _create_core()
-    _populate_standard_book(core)
+    _populate_wide_spread_book(core)
     
     cdef double ask_prices[1]
     cdef double ask_sizes[1]
     cdef OrderbookLevels delta_asks
-    cdef OrderbookLevels delta_bids = _alloc_levels(0)
-    delta_bids.num_levels = 0
+    cdef OrderbookLevels delta_bids = _empty_levels()
     cdef u64 i
     
     for i in range(100):
-        # Insert new BBO
-        ask_prices[0] = 100.005
+        # Insert new BBO inside the spread
+        ask_prices[0] = 100.02
         ask_sizes[0] = 1.0
         delta_asks = _make_levels(ask_prices, ask_sizes, 1, TICK_SIZE, LOT_SIZE)
         core.consume_deltas(delta_asks, delta_bids)
@@ -1907,25 +1949,28 @@ def test_core_rapid_insert_delete():
         core.consume_deltas(delta_asks, delta_bids)
         _free_levels(&delta_asks)
     
-    # Should not crash and book should still be valid
     cdef OrderbookLadderData* asks = core.get_asks_data()
-    assert asks.num_levels > 0
+    cdef OrderbookLadderData* bids = core.get_bids_data()
+    assert asks.num_levels == 3
+    assert bids.num_levels == 3
+    assert _entry_ticks(asks, 0) == 10003
+    assert _entry_ticks(bids, 0) == 10000
 
 
 def test_core_fill_to_max_then_insert():
-    """Test behavior when at max capacity."""
+    """Test inserting a better level into a full book evicts the worst level."""
     cdef CoreAdvancedOrderbook core = _create_core(num_levels=64)
 
-    # Fill to capacity with 64 levels each side
+    # Fill to capacity with 64 levels each side: bids 99.99..99.36, asks 100.02..100.65
     cdef double bid_prices[64]
     cdef double bid_sizes[64]
     cdef double ask_prices[64]
     cdef double ask_sizes[64]
 
     for i in range(64):
-        bid_prices[i] = 100.0 - i * 0.01
+        bid_prices[i] = (9999 - i) / 100.0
         bid_sizes[i] = 1.0
-        ask_prices[i] = 100.01 + i * 0.01
+        ask_prices[i] = (10002 + i) / 100.0
         ask_sizes[i] = 1.0
 
     cdef OrderbookLevels bids = _make_levels(bid_prices, bid_sizes, 64, TICK_SIZE, LOT_SIZE)
@@ -1934,12 +1979,14 @@ def test_core_fill_to_max_then_insert():
 
     cdef OrderbookLadderData* asks_view = core.get_asks_data()
     assert asks_view.num_levels == 64
+    assert _entry_ticks(asks_view, 0) == 10002
+    assert _entry_ticks(asks_view, 63) == 10065
 
-    # Try to insert beyond capacity at a worse price (should be ignored)
+    # Insert a better ask at 100.01 (evicts worst ask 100.65)
     cdef double delta_ask_prices[1]
     cdef double delta_ask_sizes[1]
-    delta_ask_prices[0] = 100.80  # Beyond worst ask
-    delta_ask_sizes[0] = 1.0
+    delta_ask_prices[0] = 100.01
+    delta_ask_sizes[0] = 2.0
 
     cdef OrderbookLevels delta_asks = _make_levels(
         delta_ask_prices,
@@ -1948,13 +1995,16 @@ def test_core_fill_to_max_then_insert():
         TICK_SIZE,
         LOT_SIZE,
     )
-    cdef OrderbookLevels delta_bids = _alloc_levels(0)
-    delta_bids.num_levels = 0
+    cdef OrderbookLevels delta_bids = _empty_levels()
 
     core.consume_deltas(delta_asks, delta_bids)
 
     asks_view = core.get_asks_data()
-    assert asks_view.num_levels == 64  # Still at max
+    assert asks_view.num_levels == 64
+    assert _entry_ticks(asks_view, 0) == 10001
+    assert _approx_eq(_entry_size(asks_view, 0), 2.0)
+    assert _entry_ticks(asks_view, 1) == 10002
+    assert _entry_ticks(asks_view, 63) == 10064
 
     _free_levels(&bids)
     _free_levels(&asks_snap)
@@ -2007,7 +2057,7 @@ def test_core_very_small_tick_size():
     core.consume_snapshot(asks, bids)
     
     cdef double spread = core.get_bbo_spread()
-    assert spread > 0
+    assert _approx_eq(spread, 1e-8, tol=1e-15)
     
     _free_levels(&bids)
     _free_levels(&asks)

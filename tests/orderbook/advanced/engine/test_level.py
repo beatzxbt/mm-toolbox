@@ -7,8 +7,10 @@ These are Layer 1 (primitive) tests executed via the compiled Cython test module
 
 from __future__ import annotations
 
+from importlib import import_module
 import os
 import sys
+from typing import Any
 
 import pytest
 
@@ -19,7 +21,7 @@ if test_dir not in sys.path:
     sys.path.insert(0, test_dir)
 
 try:
-    import cython_test_level as _native
+    _native: Any = import_module("cython_test_level")
 except ImportError as e:
     pytest.skip(f"Native Cython test module not built: {e}", allow_module_level=True)
 
@@ -50,6 +52,31 @@ def test_create_orderbook_level_zero_size():
 def test_create_orderbook_level_large_values():
     """Given large values, When creating OrderbookLevel, Then handles correctly."""
     _native.test_create_orderbook_level_large_values()
+
+
+def test_create_orderbook_entry_basic():
+    """Given basic parameters, When creating OrderbookEntry, Then fields and pad set."""
+    _native.test_create_orderbook_entry_basic()
+
+
+def test_create_orderbook_entry_zero_ticks():
+    """Given zero ticks, When creating OrderbookEntry, Then succeeds."""
+    _native.test_create_orderbook_entry_zero_ticks()
+
+
+def test_create_orderbook_entry_zero_lots():
+    """Given zero lots, When creating OrderbookEntry, Then succeeds."""
+    _native.test_create_orderbook_entry_zero_lots()
+
+
+def test_create_orderbook_entry_large_values():
+    """Given large values, When creating OrderbookEntry, Then handles correctly."""
+    _native.test_create_orderbook_entry_large_values()
+
+
+def test_create_orderbook_entry_pad_always_zero():
+    """Given any values, When creating OrderbookEntry, Then _pad is always zero."""
+    _native.test_create_orderbook_entry_pad_always_zero()
 
 
 def test_convert_price_to_tick_basic():

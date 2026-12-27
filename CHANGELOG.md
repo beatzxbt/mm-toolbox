@@ -4,6 +4,52 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+## 1.0.0 (2026-12-27)
+
+Production release hardening across all modules, tests, static typing, packaging, and CI:
+
+### Orderbook
+- Reject `None` on Cython extension-type and required NumPy parameters in `AdvancedOrderbook` and `OrderbookLevels` with `TypeError` instead of out-of-bounds struct reads or silent empty-side overwrites.
+- Track explicit initialization in `CoreAdvancedOrderbook` so depleted initialized books recover on subsequent deltas/BBOs, align fresh-book `consume_bbo` parity across backends, and guard uninitialized `Standard.Orderbook.consume_deltas` against accumulating phantom levels.
+- Fix non-integer-reciprocal tick/lot precision (`0.9`, `0.3`, `0.45`, etc.) in `tick_to_price`, `price_from_ticks`/`size_from_lots`, and `_required_depth`; validate u64 overflow in `is_bbo_crossed` and `does_bbo_price_change`.
+- Reject non-finite (`-inf`, `+inf`, `NaN`) metric sizes/impact bands, zero-anchor quote conversions, and subnormal `tick_size`/`lot_size` with infinite reciprocals; prevent `0.0 / 0.0` `NaN` on subnormal quote sizes.
+- Validate monotonicity on subsequent multi-level snapshots/deltas under `UNKNOWN` sortedness, bounds-check `CyAdvancedOrderbook.get_bid`/`get_ask`, add capacity-doubling and C ladder guards, prevent `get_bids()`/`get_asks()` from mutating active NumPy export views, and align `Standard` mid/spread rounding with `price_from_ticks`.
+
+### Ringbuffer & Shared Memory
+- Fix `BytesRingBuffer`/`BytesRingBufferFast` `insert_batch` (`only_insert_unique=True` and non-unique) to pre-validate all items atomically, synchronize `_head`/`_tail`/`_size`, zero-initialize `_lengths`, prevent double-free on allocation failure, reject `None`/non-`bytes`, enforce `only_insert_unique` in `insert_char`, and release strong references on `consume()`/`clear()`.
+- Fix `SIGSEGV` in `_contains_u64`/`_insert_u64` on `None`, rewrite `NumericRingBuffer.contains()` without fused-type mismatch crashes across all supported dtypes, and make `NumericRingBuffer.insert_batch` atomic.
+- Fix multi-waiter `aconsume()` race, empty `peekleft()`/`peekright()` checks, `consume_all()` / `_insert_u64()` timestamps, and `GenericRingBuffer.contains()` exception resilience.
+- Retry transient overwrite tears in SHM `shm_snapshot_begin`/`shm_message_count`/`_snapshot`/`_full` and CAS races in `consume_all()`/`consume_all_into()`/`clear()`, bounding drain operations to the initial `write_pos` window.
+- Release the GIL during `consume_into()` spin waits, add `noexcept nogil` across SHM atomics/memory helpers (zero Cython compiler warnings), use C `getpid()` for fork/shutdown safety, widen `capacity_bytes` to `Py_ssize_t`, claim creator lease before publishing magic, fix `ShmMpscConsumer.peekright()` shard ordering, expose `ring_capacity`, and fix all ringbuffer `.pyi` stubs and `protocol.py` assignability.
+
+### WebSocket
+- Close late-negotiated listeners when `WsConnection.new()` is cancelled mid-handshake to prevent orphaned connections, transports, and `_latency_loop` tasks.
+- Enforce RFC 6455 §5.4 fragmentation state and multi-fragment `max_frame_size` enforcement (`WSProtocolError`) instead of delivering truncated or stray continuation fragments.
+- Stop `WsPool` async iteration when `auto_reconnect=False` and all connections drop; use collision-free monotonic `conn_id`s; retain at least one live socket during degraded-pool eviction; isolate per-transport `pause_reading()`/`resume_reading()` errors.
+- Widen `WsConnection.get_seq_id()` to 64-bit `i64`, close failed `on_connect` sockets immediately, harden `WsPool` concurrent `__aenter__`/`close()` task lifecycle and monotonic eviction clock, await `WsSingle.start()` tasks on in-callback close, reject async/keyword-only `on_message` callbacks, send RFC 6455 close replies, and fix `connection.pyi`.
+
+### Logging
+- Support worker-before-master SHM startup cleanly, isolate non-UTF-8 bytes in `format_log()` (`errors="replace"`), format `timestamp_ns == 0` as Unix epoch, and use actual attached SHM shard capacity in `WorkerLogger`.
+- Fix standard `BaseLogHandler.close()` startup TOCTOU race, `remaining == 0` timeout accounting, idle close latency, and `FileLogHandler` direct UTF-8 append without truncation races.
+- Prevent `close()` self-deadlock from `_on_error`, break daemon-thread GC cycles with weakref finalizers, guard cross-thread `WorkerLogger.shutdown()`, synchronize direct logging and concurrent `shutdown()`, and mark `MasterLogger` stopped if consumer attachment fails.
+- Honor Telegram 429 `parameters.retry_after`, normalize naive asctime HTTP-dates to UTC, redact Discord/Telegram tokens from errors, validate Telegram credentials and `LoggerConfig` format/level types, reject `None` payloads, and replace unaligned pointer dereferences in `BinaryWriter` with `memcpy`.
+
+### Candles & Moving Averages
+- Preserve exact `int` timestamps in `Candle.open_time_ms`/`close_time_ms` (restoring `msgspec` round-trip) and exact integer stale-trade comparisons above `2**53`.
+- Fix spurious `ValueError` on nearly-full partial candles in `VolumeCandles`/`MultiCandles` and on non-binary intervals in `TimeCandles` (plus `+inf` overflow rejection); make `initialize()` and `process_trade()` error handling atomic; preserve closed candles across post-`set_result` async waiter cancellation; guard VWAP and `PriceCandles` overflow.
+- Add amortized-O(1) periodic resynchronization with Neumaier summation and overflow recovery to `SimpleMovingAverage` and `WeightedMovingAverage`; prevent `TimeExponentialMovingAverage` backward clock rewinds and signed `int64_t` overflow UB; raise `NotImplementedError` on abstract `MovingAverage` methods and align `new_val` parameter names.
+
+### Rate Limiter, Rounding, Time, Weights, & Filter
+- Re-validate `RateLimiterConfig` and nested configs in `RateLimiter.__cinit__` (preventing C divide-by-zero and OOB writes on mutated configs), widen factory capacities to 64-bit, propagate clock errors, and fix `result.pyi`.
+- Preserve exact IEEE-754 grid points across all supported exponents `[-308, 308]` in `Rounder`, support read-only NumPy arrays (`const double[:]`), reject `None` with `TypeError`, canonicalize `-0.0`, and fix `rounder.pyi`.
+- Fix `c_time_iso8601` `.1000Z` carry rounding and `+1.0s` FP/integer boundary jumps, normalize negative fast-path remainders, and treat naive `iso8601_to_unix` datetimes as UTC.
+- Enforce strict integer `window`/`num` validation across all weight generators and stabilize/validate `geometric_weights` for all `r`; fix `DataBoundsFilter.check_and_update(0.0)` initialization and subnormal threshold underflow.
+
+### Build, Packaging, CI, Examples, Benchmarks, & Tests
+- Fix `UV_NO_SYNC=1` / `--group build` across CI workflows and `Makefile`, add `master` branch CI triggers, pin `cibuildwheel` in `uv tool run --from`, add macOS C tests and full wheel matrix/`py.typed`/native-extension release artifact validation, tighten `pyproject.toml` package discovery, and switch Dependabot to `uv`.
+- Fix SHM SPSC 8-byte alignment capacity calculation, MPSC producer leak, WebSocket local benchmark port/accounting, orderbook `--operations 100000` sentinel, unsafe POSIX signal handlers in `examples/shm_mpsc_pipeline.py`, and off-by-one candle logging in `examples/binance_stream.py`.
+- Replace sham/tautological/permanently-skipped tests, expose dead Cython tests, fix C/Python test resource leaks, expand strict `make typecheck` across the entire repository (`src/`, `tests/`, `examples/`, `benchmarks/`, `scripts/`), and add comprehensive regression and sanitizer coverage.
+
 ## 1.0.0b11 (2026-11-25, unpublished candidate)
 
 - Share candle trade validation and stale-input acceptance across candle types, preserve equal timestamps, reset trigger state during replay, and provide consistent retained-history indexing and iteration.

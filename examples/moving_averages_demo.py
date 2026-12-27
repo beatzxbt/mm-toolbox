@@ -13,7 +13,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import math
 import signal
+import sys
+from pathlib import Path
 
 import msgspec
 import numpy as np
@@ -27,18 +30,17 @@ from mm_toolbox.moving_average import (
 from mm_toolbox.time.time import time_ms
 from mm_toolbox.websocket import WsConnectionConfig, WsPool, WsPoolConfig
 
-if __package__:
-    from ._stream_guard import (
+try:
+    from examples._stream_guard import (
         FeedSubscription,
         assert_no_receive_loss,
-        feed_messages,
         run_feeds,
     )
-else:
-    from _stream_guard import (
+except ModuleNotFoundError:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from examples._stream_guard import (
         FeedSubscription,
         assert_no_receive_loss,
-        feed_messages,
         run_feeds,
     )
 
@@ -146,28 +148,17 @@ class MovingAverageSuite:
         }
 
 
-async def _consume_bbo(
-    suite: MovingAverageSuite,
-    pool: WsPool,
-    shutdown_event: asyncio.Event,
-) -> None:
-    """Consume BBO messages and update the moving average suite.
-
-    Args:
-        suite: The MovingAverageSuite to update.
-        pool: The WsPool connected to the Binance bookTicker stream.
-        shutdown_event: Event to signal shutdown.
-    """
-    async for msg in feed_messages(pool, "BBO", connections=2):
-        if shutdown_event.is_set():
-            break
-        _process_bbo_message(msg, suite)
-
-
 def _process_bbo_message(message: bytes, suite: MovingAverageSuite) -> None:
     """Decode and apply one best-bid-offer update."""
     data = msgspec.json.decode(message, type=dict)
-    suite.process_bbo(float(data["b"]), float(data["a"]))
+    bid, ask = float(data["b"]), float(data["a"])
+    if not (math.isfinite(bid) and bid > 0.0 and math.isfinite(ask) and ask > 0.0):
+        print(
+            f"Skipping invalid BBO: bid={data['b']}, ask={data['a']}",
+            file=sys.stderr,
+        )
+        return
+    suite.process_bbo(bid, ask)
 
 
 async def _print_loop(
@@ -295,7 +286,6 @@ async def main(duration_s: float | None = None) -> None:
             duration_handle.cancel()
         for sig in (signal.SIGINT, signal.SIGTERM):
             loop.remove_signal_handler(sig)
-        pool.close()
         assert_no_receive_loss(pool, "BBO")
 
 

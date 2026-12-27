@@ -24,15 +24,17 @@ from .scenarios import (
 
 @lru_cache(maxsize=262144)
 def _export_units(value, quantum):
-    """Floor raw exports, correcting only representation noise near an integer.
+    """Floor raw exports, correcting only double-precision ULP noise near an integer.
 
     This test-owned conversion does not import production precision helpers.
-    A tolerance of one millionth of a unit cannot conceal a one-tick/lot error.
+    Tolerance is bounded to double-precision rounding noise so export rounding
+    regressions cannot be masked.
     Standard levels are checked through their actual cached integer fields.
     """
     ratio = Decimal(str(value)) / quantum
     nearest = ratio.to_integral_value(rounding=ROUND_HALF_EVEN)
-    if abs(ratio - nearest) < Decimal("0.000001"):
+    tol = min(Decimal("1e-9"), max(Decimal("1e-12"), abs(nearest) * Decimal("1e-13")))
+    if abs(ratio - nearest) <= tol:
         return int(nearest)
     return int(ratio.to_integral_value(rounding=ROUND_FLOOR))
 
@@ -411,3 +413,148 @@ def test_seeded_corpus_contains_required_event_families(index, seed):
         event.kind == "deltas" and len(event.asks) + len(event.bids) > 8
         for event in events
     ), context
+
+
+@pytest.mark.parametrize("target_name", TARGETS)
+@pytest.mark.parametrize("bad_value", [float("-inf"), float("inf"), float("nan")])
+def test_nonfinite_metric_arguments_raise_across_backends(target_name, bad_value):
+    """M1: -inf, +inf, and NaN must raise ValueError across all metric queries."""
+    target = make_target(target_name)
+    reference = ReferenceBook(capacity=64)
+    asks = [(105.0, 10.0, 1), (106.0, 20.0, 2)]
+    bids = [(100.0, 10.0, 3), (99.0, 20.0, 4)]
+    target.snapshot(asks, bids)
+    reference.snapshot(asks, bids)
+
+    for name, args in [
+        ("get_volume_weighted_mid_price", (bad_value, True)),
+        ("get_volume_weighted_mid_price", (bad_value, False)),
+        ("get_price_impact", (bad_value, True, True)),
+        ("get_price_impact", (bad_value, False, False)),
+        ("get_size_for_price_impact_bps", (bad_value, True, True)),
+        ("get_size_for_price_impact_bps", (bad_value, False, False)),
+    ]:
+        with pytest.raises(ValueError):
+            reference.query(name, *args)
+        with pytest.raises(ValueError):
+            target.query(name, *args)
+
+
+@pytest.mark.parametrize("target_name", TARGETS)
+@pytest.mark.parametrize("method", ["does_bbo_cross", "does_bbo_price_change"])
+@pytest.mark.parametrize(
+    "prices",
+    [(1e30, 1e31), (float(2**64), 105.0), (100.0, float(2**64))],
+)
+def test_bbo_comparisons_reject_u64_overflow_prices(target_name, method, prices):
+    """H3: u64-overflowing prices must raise ValueError, never truncate to 0 ticks."""
+    target = make_target(target_name)
+    reference = ReferenceBook(capacity=64)
+    target.snapshot([(105.0, 10.0, 1)], [(100.0, 10.0, 2)])
+    reference.snapshot([(105.0, 10.0, 1)], [(100.0, 10.0, 2)])
+
+    with pytest.raises(ValueError):
+        reference.query(method, *prices)
+    with pytest.raises(ValueError):
+        target.query(method, *prices)
+
+
+@pytest.mark.parametrize("target_name", TARGETS)
+def test_quote_currency_zero_anchor_price_raises_value_error(target_name):
+    """H4: Zero anchor price for quote-currency conversion raises ValueError."""
+    target = make_target(target_name)
+    reference = ReferenceBook(capacity=64)
+    # best_bid = 0.0 (tick 0), best_ask = 1.0 (tick 1) -> mid_ticks == 0, bid anchor == 0
+    target.snapshot([(1.0, 5.0, 1)], [(0.0, 5.0, 2)])
+    reference.snapshot([(1.0, 5.0, 1)], [(0.0, 5.0, 2)])
+
+    for name, args in [
+        ("get_volume_weighted_mid_price", (10.0, False)),
+        ("get_price_impact", (10.0, False, False)),
+    ]:
+        with pytest.raises(ValueError, match="zero anchor price"):
+            reference.query(name, *args)
+        with pytest.raises(ValueError, match="zero anchor price"):
+            target.query(name, *args)
+
+    # Buy impact anchors on best_ask=1.0 (nonzero), so quote conversion succeeds.
+    assert target.query("get_price_impact", 5.0, True, False) == 0.0
+
+
+@pytest.mark.parametrize("target_name", TARGETS[1:])
+@pytest.mark.parametrize("kind", ["snapshot", "deltas"])
+@pytest.mark.parametrize(
+    "violation", ["unsorted-asks", "reversed-asks", "unsorted-bids", "reversed-bids"]
+)
+def test_unknown_sortedness_rejects_subsequent_unsorted_or_reversed_batches(
+    target_name, kind, violation
+):
+    """H6: UNKNOWN sortedness must keep validating order after direction is locked."""
+    target = make_target(target_name)
+    reference = ReferenceBook(capacity=64)
+    init_asks = [(105.0, 1.0, 1), (106.0, 2.0, 2), (107.0, 3.0, 3)]
+    init_bids = [(100.0, 1.0, 4), (99.0, 2.0, 5), (98.0, 3.0, 6)]
+    _raw_ingest(target, target_name, "snapshot", init_asks, init_bids)
+    reference.snapshot(init_asks, init_bids)
+
+    if kind == "deltas":
+        # First multi-level delta batch locks delta direction (asks asc, bids desc).
+        seed_asks = [(105.0, 4.0, 1), (106.0, 5.0, 2)]
+        seed_bids = [(100.0, 4.0, 4), (99.0, 5.0, 5)]
+        _raw_ingest(target, target_name, "deltas", seed_asks, seed_bids)
+        reference.deltas(seed_asks, seed_bids)
+
+    # Build a subsequent bulk batch (> SMALL_DELTA_LIMIT = 8 entries total)
+    # that violates the locked direction.
+    valid_asks = [(float(105 + i), 1.0, 1) for i in range(6)]
+    valid_bids = [(float(100 - i), 1.0, 1) for i in range(6)]
+    if violation == "unsorted-asks":
+        bad_asks = [valid_asks[0], valid_asks[2], valid_asks[1], *valid_asks[3:]]
+        bad_bids = valid_bids
+    elif violation == "reversed-asks":
+        bad_asks = list(reversed(valid_asks))
+        bad_bids = valid_bids
+    elif violation == "unsorted-bids":
+        bad_asks = valid_asks
+        bad_bids = [valid_bids[0], valid_bids[2], valid_bids[1], *valid_bids[3:]]
+    else:
+        bad_asks = valid_asks
+        bad_bids = list(reversed(valid_bids))
+
+    with pytest.raises(ValueError, match="(?i)unsorted"):
+        _raw_ingest(target, target_name, kind, bad_asks, bad_bids)
+    assert_state(
+        target,
+        reference,
+        f"target={target_name} kind={kind} violation={violation} state preserved",
+    )
+
+
+@pytest.mark.parametrize(
+    ("tick_size", "bid_ticks", "ask_ticks"),
+    [
+        (0.01, 1, 4),  # spread = 3 ticks -> 0.03; mid = 2 ticks -> 0.02
+        (0.01, 2, 5),  # spread = 3 ticks -> 0.03; mid = 3 ticks -> 0.03
+        (0.1, 1, 4),  # spread = 3 ticks -> 0.3; mid = 2 ticks -> 0.2
+        (0.1, 5, 9),  # spread = 4 ticks -> 0.4; mid = 7 ticks -> 0.7
+        (0.001, 1, 4),  # spread = 3 ticks -> 0.003
+        (0.3, 1, 4),
+        (0.9, 1, 4),
+    ],
+)
+def test_standard_and_advanced_exact_mid_and_spread_parity(
+    tick_size, bid_ticks, ask_ticks
+):
+    """M6: Standard and Advanced produce bit-for-bit identical mid and spread floats."""
+    bid_price = float(Decimal(bid_ticks) * Decimal(str(tick_size)))
+    ask_price = float(Decimal(ask_ticks) * Decimal(str(tick_size)))
+    books = [make_target(name, tick=tick_size, lot=1.0) for name in TARGETS]
+    for book in books:
+        book.snapshot([(ask_price, 1.0, 1)], [(bid_price, 1.0, 1)])
+
+    mids = [book.query("get_mid_price") for book in books]
+    spreads = [book.query("get_bbo_spread") for book in books]
+    assert mids[0] == mids[1] == mids[2], f"mid drift for tick={tick_size}: {mids}"
+    assert spreads[0] == spreads[1] == spreads[2], (
+        f"spread drift for tick={tick_size}: {spreads}"
+    )

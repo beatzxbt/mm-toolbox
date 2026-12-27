@@ -23,6 +23,8 @@ class ShmSpscConfig(Struct):
             raise ValueError("path must be non-empty")
         if self.capacity_bytes <= 0:
             raise ValueError("capacity_bytes must be > 0")
+        if self.capacity_bytes > (1 << 62):
+            raise ValueError("capacity_bytes must be <= 2**62")
         if self.spin_wait <= 0:
             raise ValueError("spin_wait must be > 0")
         if self.unlink_on_close and not self.create:
@@ -73,6 +75,8 @@ class ShmMpscConfig(Struct):
             raise ValueError("path must be non-empty")
         if self.capacity_bytes <= 0:
             raise ValueError("capacity_bytes must be > 0")
+        if self.capacity_bytes > (1 << 62):
+            raise ValueError("capacity_bytes must be <= 2**62")
         if self.num_rings < 0:
             raise ValueError("num_rings must be >= 0")
         if self.spin_wait <= 0:

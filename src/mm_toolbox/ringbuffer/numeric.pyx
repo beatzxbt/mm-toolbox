@@ -1,14 +1,20 @@
 import asyncio
+import math
 import numpy as np
 from typing import Iterator
 
 cimport numpy as cnp
-from libc.stdint cimport uint64_t as u64
+from libc.math cimport isnan
+from libc.stdint cimport (
+    int8_t, int16_t, int32_t, int64_t,
+    uint8_t, uint16_t, uint32_t, uint64_t as u64,
+)
 
 from mm_toolbox.time.time cimport time_monotonic_ns
-from .numeric cimport numeric_t
 
 _UINT64_DTYPE = np.dtype(np.uint64)
+_FLOAT64_EXACT_INT_MAX = 1 << 53
+_FLOAT32_EXACT_INT_MAX = 1 << 24
 
 
 cpdef object resolve_numeric_dtype(object dtype):
@@ -57,6 +63,9 @@ cdef class NumericRingBuffer:
         self._latest_insert_time_ns = 0
         self._latest_consume_time_ns = 0
         self._dtype = resolve_numeric_dtype(dtype)
+        self._dtype_kind = <char>ord(self._dtype.kind)
+        self._dtype_itemsize = <int>self._dtype.itemsize
+        self._dtype_isnative = bool(self._dtype.isnative)
         self._buffer = np.empty(self._max_capacity, dtype=self._dtype)
         self._buffer_not_empty_event = asyncio.Event() 
         self._disable_async = disable_async
@@ -109,30 +118,40 @@ cdef class NumericRingBuffer:
         return True
 
     def insert_batch(self, object items) -> bool:
-        """Add a batch of elements to the end of the buffer.
+        """Add a batch of elements to the end of the buffer atomically.
 
         Args:
-            items: Iterable of numeric values to insert.
+            items: 1-D sequence or array of numeric values to insert.
 
         Returns:
             True if the batch insert succeeded.
         """
         cdef:
-            u64 n = len(items)
+            cnp.ndarray arr
+            u64 n
             u64 old_size = self._size
             bint was_empty = self._size == 0
             u64 head = self._head
             u64 tail = self._tail
             u64 mask = self._mask
             u64 max_capacity = self._max_capacity
-            u64 i, new_size, overwrite_count = 0
+            u64 new_size, overwrite_count, first_chunk
             cnp.ndarray buf = self._buffer
 
+        if items is None:
+            raise TypeError("items cannot be None")
+
+        arr = np.asarray(items, dtype=self._dtype)
+        if arr.ndim != 1:
+            raise ValueError(
+                f"Expected 1-D sequence of numeric values, got {arr.ndim}-D array"
+            )
+        n = <u64>arr.shape[0]
         if n == 0:
             return True
 
         if n >= max_capacity:
-            items = items[-max_capacity:]
+            arr = arr[n - max_capacity:]
             n = max_capacity
 
         if old_size + n > max_capacity:
@@ -142,11 +161,14 @@ cdef class NumericRingBuffer:
         else:
             new_size = old_size + n
 
-        for i in range(n):
-            buf[head] = items[i]
-            head = (head + 1) & mask
+        first_chunk = max_capacity - head
+        if n <= first_chunk:
+            buf[head:head + n] = arr
+        else:
+            buf[head:] = arr[:first_chunk]
+            buf[:n - first_chunk] = arr[first_chunk:]
 
-        self._head = head
+        self._head = (head + n) & mask
         self._tail = tail
         self._size = new_size
         if not self._disable_async and was_empty:
@@ -154,29 +176,180 @@ cdef class NumericRingBuffer:
         self._latest_insert_time_ns = <u64>time_monotonic_ns()
         return True
 
-    cpdef bint contains(self, numeric_t item):
+    cpdef bint contains(self, object item):
         """Checks if the item exists in the buffer, searching from newest to oldest.
 
         Args:
-            item: Numeric value to search for.
+            item: Numeric value (Python int/float or NumPy scalar) to search for.
 
         Returns:
             True if the item is found in the buffer.
         """
-        if self.is_empty():
+        if self._size == 0:
             return False
 
         cdef:
             u64 idx = (self._head - 1) & self._mask
             u64 remaining = self._size
-            numeric_t[::1] buf = self._buffer
+            u64 mask = self._mask
+            char kind = self._dtype_kind
+            int sz = self._dtype_itemsize
+            const void* data_ptr
+            double dval
+            int64_t ival
+            u64 uval
+            object int_val
+            cnp.ndarray buf = self._buffer
 
-        while remaining:
-            if buf[idx] == item:
-                return True
-            idx = (idx - 1) & self._mask
-            remaining -= 1
-        return False
+        if not self._dtype_isnative or not isinstance(item, (int, float, np.integer, np.floating)):
+            while remaining:
+                try:
+                    if bool(buf[idx] == item):
+                        return True
+                except Exception:
+                    pass
+                idx = (idx - 1) & mask
+                remaining -= 1
+            return False
+
+        data_ptr = cnp.PyArray_DATA(self._buffer)
+
+        if kind == b'f':
+            if isinstance(item, (float, np.floating)):
+                dval = <double>item
+                if isnan(dval):
+                    return False
+            else:
+                int_val = int(item)
+                if sz == 8:
+                    if -_FLOAT64_EXACT_INT_MAX <= int_val <= _FLOAT64_EXACT_INT_MAX:
+                        dval = <double>int_val
+                    else:
+                        try:
+                            dval = float(int_val)
+                        except OverflowError:
+                            return False
+                        if not math.isfinite(dval) or int(dval) != int_val:
+                            return False
+                else:
+                    if -_FLOAT32_EXACT_INT_MAX <= int_val <= _FLOAT32_EXACT_INT_MAX:
+                        dval = <double>int_val
+                    else:
+                        try:
+                            dval = float(int_val)
+                        except OverflowError:
+                            return False
+                        if not math.isfinite(dval) or (<double>(<float>dval)) != dval or int(dval) != int_val:
+                            return False
+
+            if sz == 8:
+                while remaining:
+                    if (<const double*>data_ptr)[idx] == dval:
+                        return True
+                    idx = (idx - 1) & mask
+                    remaining -= 1
+                return False
+            else:
+                while remaining:
+                    if <double>((<const float*>data_ptr)[idx]) == dval:
+                        return True
+                    idx = (idx - 1) & mask
+                    remaining -= 1
+                return False
+
+        if isinstance(item, (float, np.floating)):
+            dval = <double>item
+            if not math.isfinite(dval) or dval != math.trunc(dval):
+                return False
+            int_val = int(dval)
+        else:
+            int_val = int(item)
+
+        if kind == b'i':
+            if sz == 1:
+                if int_val < -128 or int_val > 127:
+                    return False
+                ival = <int64_t>int_val
+                while remaining:
+                    if (<const int8_t*>data_ptr)[idx] == <int8_t>ival:
+                        return True
+                    idx = (idx - 1) & mask
+                    remaining -= 1
+                return False
+            elif sz == 2:
+                if int_val < -32768 or int_val > 32767:
+                    return False
+                ival = <int64_t>int_val
+                while remaining:
+                    if (<const int16_t*>data_ptr)[idx] == <int16_t>ival:
+                        return True
+                    idx = (idx - 1) & mask
+                    remaining -= 1
+                return False
+            elif sz == 4:
+                if int_val < -2147483648 or int_val > 2147483647:
+                    return False
+                ival = <int64_t>int_val
+                while remaining:
+                    if (<const int32_t*>data_ptr)[idx] == <int32_t>ival:
+                        return True
+                    idx = (idx - 1) & mask
+                    remaining -= 1
+                return False
+            else:
+                if int_val < -9223372036854775808 or int_val > 9223372036854775807:
+                    return False
+                ival = <int64_t>int_val
+                while remaining:
+                    if (<const int64_t*>data_ptr)[idx] == ival:
+                        return True
+                    idx = (idx - 1) & mask
+                    remaining -= 1
+                return False
+
+        # Unsigned integer ('u')
+        if int_val < 0:
+            return False
+        if sz == 1:
+            if int_val > 255:
+                return False
+            uval = <u64>int_val
+            while remaining:
+                if (<const uint8_t*>data_ptr)[idx] == <uint8_t>uval:
+                    return True
+                idx = (idx - 1) & mask
+                remaining -= 1
+            return False
+        elif sz == 2:
+            if int_val > 65535:
+                return False
+            uval = <u64>int_val
+            while remaining:
+                if (<const uint16_t*>data_ptr)[idx] == <uint16_t>uval:
+                    return True
+                idx = (idx - 1) & mask
+                remaining -= 1
+            return False
+        elif sz == 4:
+            if int_val > 4294967295:
+                return False
+            uval = <u64>int_val
+            while remaining:
+                if (<const uint32_t*>data_ptr)[idx] == <uint32_t>uval:
+                    return True
+                idx = (idx - 1) & mask
+                remaining -= 1
+            return False
+        else:
+            if int_val > 18446744073709551615:
+                return False
+            uval = <u64>int_val
+            while remaining:
+                if (<const u64*>data_ptr)[idx] == uval:
+                    return True
+                idx = (idx - 1) & mask
+                remaining -= 1
+            return False
 
     cpdef object consume(self):
         """Remove and return the first element from the buffer.
@@ -213,6 +386,7 @@ cdef class NumericRingBuffer:
         self.__enforce_ringbuffer_not_empty()
         cdef cnp.ndarray result = self.unwrapped()
         self.clear()
+        self._latest_consume_time_ns = <u64>time_monotonic_ns()
         return result
 
     def consume_iterable(self) -> Iterator[object]:
@@ -234,9 +408,8 @@ cdef class NumericRingBuffer:
             RuntimeError: If async operations are disabled.
         """
         self.__enforce_async_not_disabled()
-        if self._size > 0:
-            return self.consume()
-        await self._buffer_not_empty_event.wait()
+        while self._size == 0:
+            await self._buffer_not_empty_event.wait()
         return self.consume()
 
     async def aconsume_iterable(self):
@@ -260,7 +433,11 @@ cdef class NumericRingBuffer:
 
         Returns:
             The newest numeric value in the buffer.
+
+        Raises:
+            IndexError: If the buffer is empty.
         """
+        self.__enforce_ringbuffer_not_empty()
         cdef:
             u64 head = self._head
             u64 mask = self._mask
@@ -273,7 +450,11 @@ cdef class NumericRingBuffer:
 
         Returns:
             The oldest numeric value in the buffer.
+
+        Raises:
+            IndexError: If the buffer is empty.
         """
+        self.__enforce_ringbuffer_not_empty()
         cdef:
             u64 tail = self._tail
             cnp.ndarray buf = self._buffer
@@ -308,24 +489,8 @@ cdef class NumericRingBuffer:
         return self._size == self._max_capacity
 
     def __contains__(self, item):
-        """Check if a item is present in the buffer."""
-        # Code is identical to contains() but uses a different method signature
-        # to avoid type checking issues. Due to this, it is guaranteed to be
-        # slower than calling contains() directly.
-        if self.is_empty():
-            return False
-
-        cdef:
-            u64 idx = (self._head - 1) & self._mask
-            u64 remaining = self._size
-            cnp.ndarray buf = self._buffer
-
-        while remaining:
-            if buf[idx] == item:
-                return True
-            idx = (idx - 1) & self._mask
-            remaining -= 1
-        return False
+        """Check if an item is present in the buffer."""
+        return self.contains(item)
 
     def __len__(self):
         """Get the number of elements currently in the buffer."""
@@ -351,7 +516,9 @@ cdef class NumericRingBuffer:
 
 
 cdef inline void _enforce_u64_dtype(NumericRingBuffer ringbuffer):
-    """Ensure helper fast-paths only run on uint64-backed buffers."""
+    """Ensure helper fast-paths only run on non-None uint64-backed buffers."""
+    if ringbuffer is None:
+        raise TypeError("Argument 'ringbuffer' has incorrect type (expected NumericRingBuffer, got NoneType)")
     if ringbuffer._dtype != _UINT64_DTYPE:
         raise TypeError(
             "uint64 fast-path requires NumericRingBuffer(dtype=np.uint64), "
@@ -407,3 +574,4 @@ cpdef void _insert_u64(NumericRingBuffer ringbuffer, cnp.uint64_t item):
 
     if not ringbuffer._disable_async and was_empty:
         ringbuffer._buffer_not_empty_event.set()
+    ringbuffer._latest_insert_time_ns = <u64>time_monotonic_ns()

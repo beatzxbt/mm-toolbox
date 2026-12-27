@@ -47,10 +47,12 @@ cdef OrderbookLevels _alloc_levels(u64 count):
     Returns:
         OrderbookLevels with allocated array and num_levels set.
     """
-    cdef OrderbookLevel* arr = <OrderbookLevel*>malloc(count * sizeof(OrderbookLevel))
     cdef OrderbookLevels levels
     levels.num_levels = count
-    levels.levels = arr
+    if count == 0:
+        levels.levels = NULL
+        return levels
+    levels.levels = <OrderbookLevel*>malloc(count * sizeof(OrderbookLevel))
     return levels
 
 

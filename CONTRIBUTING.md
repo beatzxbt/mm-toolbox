@@ -23,7 +23,7 @@ Thank you for contributing to MM Toolbox. This document covers everything you ne
 
 - **Python**: CPython 3.12 through 3.15 (standard GIL build)
 - **uv**: Modern Python package manager ([install guide](https://docs.astral.sh/uv/))
-- **C compiler**: GCC (for Cython/C extensions)
+- **C compiler**: GCC on Linux or Clang on macOS (for Cython/C extensions)
 - **Make**: For build automation
 
 Verify your environment:
@@ -414,7 +414,7 @@ class TestCandlesIntegration:
 
     def test_process_trade_updates_ohlc(self):
         """Given multiple trades, OHLC reflects correct ranges."""
-        candles = TimeBasedCandles(...)
+        candles = TimeCandles(...)
         # ... realistic multi-trade scenario
 ```
 
@@ -501,7 +501,7 @@ uv run pytest tests/moving_average/test_moving_average_base.py -xvv
 | ----------------------- | --------------------------------------------------------- |
 | `make fix`              | Run formatter + typechecker (do this before every commit) |
 | `make format`           | Run ruff format + ruff check --fix                        |
-| `make typecheck`        | Run `ty` type checker on `src/`                           |
+| `make typecheck`        | Run `ty` type checker across `src/`, `tests/`, `examples/`, `benchmarks/`, and `scripts/` |
 | `make test-all`         | Run full C + Python test suite                            |
 | `make test-py`          | Run Python tests only                                     |
 | `make test-c`           | Run C unit tests only                                     |
@@ -667,14 +667,14 @@ uv sync --all-groups
 # Development build
 make build-lib
 
-# Binary wheel for current platform
-make wheel
+# PEP 517 wheel for current platform (recommended)
+make wheel-pep517
 
 # Source distribution
 make sdist
 
-# PEP 517 clean build
-make wheel-pep517
+# Both PEP 517 wheel and sdist
+make dist
 
 # Validate wheel contains native extensions
 make wheel-check
@@ -689,7 +689,7 @@ For CI/CD or local cross-platform builds:
 uv add --group build cibuildwheel
 
 # Build for current platform
-uv run cibuildwheel --platform auto
+uv run --group build cibuildwheel --platform auto
 ```
 
 Configured for standard GIL-enabled CPython:
@@ -722,7 +722,7 @@ validated tag as `--ref`; running it from a branch will fail the release gate.
 2. [ ] Update CHANGELOG
 3. [ ] Run `make test-all`
 4. [ ] Run `make fix`
-5. [ ] Clean build: `make clean-dist && make wheel`
+5. [ ] Clean build: `make clean-dist && make dist` (uses `make wheel-pep517` + `make sdist`)
 6. [ ] Check distribution: `make check-dist`
 7. [ ] Test on TestPyPI: `make upload-test`
 8. [ ] Verify installation from TestPyPI
@@ -744,7 +744,7 @@ validated tag as `--ref`; running it from a branch will fail the release gate.
 uv sync --all-groups
 
 # Check Cython version
-uv run cython --version  # Should be >= 3.0.11
+uv run cython --version  # Should be >= 3.3.0
 
 # Clean and rebuild
 make remove-build
@@ -789,7 +789,7 @@ make build-test
 
 ```bash
 make wheel-check
-# If fails, rebuild: make remove-build-lib && make wheel
+# If fails, rebuild: make remove-build-lib && make wheel-pep517
 ```
 
 **Upload fails:**

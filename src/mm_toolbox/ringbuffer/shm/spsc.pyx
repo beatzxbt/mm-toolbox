@@ -1,26 +1,22 @@
 """SPSC shared-memory bytes ring buffers."""
 
-import ctypes
 import os
 import stat
 from libc.stdint cimport uint64_t as u64
-from libc.string cimport memcpy
 from libc.stddef cimport size_t
 from libc.errno cimport errno
-from libc.stdlib cimport malloc, free
-
-_libc = ctypes.CDLL(None)
-_sched_yield = _libc.sched_yield
+from posix.types cimport off_t
+from posix.unistd cimport getpid
 
 cdef extern from "sys/mman.h":
-    void* mmap(void* addr, size_t length, int prot, int flags, int fd, long offset)
-    int munmap(void* addr, size_t length)
+    void* mmap(void* addr, size_t length, int prot, int flags, int fd, off_t offset) noexcept nogil
+    int munmap(void* addr, size_t length) noexcept nogil
     int PROT_READ
     int PROT_WRITE
     int MAP_SHARED
 
 cdef extern from "fcntl.h":
-    int open(const char* path, int oflag, ...)
+    int open(const char* path, int oflag, ...) noexcept nogil
     int O_RDWR
     int O_CREAT
     int O_EXCL
@@ -28,17 +24,17 @@ cdef extern from "fcntl.h":
     int O_CLOEXEC
 
 cdef extern from "unistd.h":
-    int ftruncate(int fd, long length)
-    int close(int fd)
-
-cdef extern from "../../time/ctime_impl.h":
-    long long c_time_monotonic_ns() nogil
+    int ftruncate(int fd, off_t length) noexcept nogil
+    int close(int fd) noexcept nogil
 
 from .header cimport ShmHeader
 from ._shm cimport (
-    _ShmRingBase, _MAGIC, _HEADER_SIZE, _HEADER_ALIGN,
+    _ShmRingBase, _MAGIC, _HEADER_SIZE, _RETRY_SENTINEL,
+    _CONSUME_EMPTY, _CONSUME_RETRY, _CONSUME_TOO_SMALL,
     ShmProducerContext, ShmConsumerContext, shm_producer_claim,
-    shm_producer_release, shm_producer_insert, _try_consume, _try_consume_into, _snapshot,
+    shm_producer_release, shm_producer_insert, shm_snapshot_begin,
+    shm_consumer_clear, sched_yield,
+    _try_consume, _try_consume_into, _snapshot,
     _insert_batch, _count, _full,
 )
 from .atomics cimport atomic_load_acquire, atomic_store_release
@@ -67,29 +63,51 @@ cdef class _SharedBytesRing(_ShmRingBase):
         self._cached_read = 0
         self._cached_write = 0
 
-    cdef void _map_create(self, bytes path_b, u64 capacity_bytes, bint unlink_on_close, int spin_wait):
-        """Create and initialize a shared ring."""
+    cdef void _map_create(self, bytes path_b, u64 capacity_bytes, bint unlink_on_close, int spin_wait, u64 owner):
+        """Create and initialize a shared ring, claiming owner lease before publishing magic."""
         cdef:
             int fd
-            size_t cap = <size_t>pow2_at_least(capacity_bytes if capacity_bytes >= 8 else 8)
-            size_t total_len = _HEADER_SIZE + cap
+            int err
+            u64 req = capacity_bytes if capacity_bytes >= 8 else 8
+            u64 cap_u64 = pow2_at_least(req)
+            size_t cap
+            size_t total_len
             void* base
+        if cap_u64 == 0 or cap_u64 > (<u64>1 << 62) or cap_u64 > <u64>((<size_t>-1) - _HEADER_SIZE):
+            raise ValueError(f"capacity_bytes exceeds maximum supported size: {capacity_bytes}")
+        cap = <size_t>cap_u64
+        total_len = _HEADER_SIZE + cap
+
         fd = open(path_b, O_CREAT | O_RDWR | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         if fd < 0:
-            raise OSError(errno, "open failed for shared ring")
-        if ftruncate(fd, <long long>total_len) != 0:
-            close(fd)
-            raise OSError(errno, "ftruncate failed for shared ring")
-        os.fsync(fd)
-        base = mmap(NULL, total_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)
-        if <long>base == -1:
+            err = errno
+            raise OSError(err, "open failed for shared ring")
+        if ftruncate(fd, <off_t>total_len) != 0:
+            err = errno
             close(fd)
             try:
                 os.unlink(path_b)
-            except Exception:
+            except OSError:
                 pass
-            finally:
-                raise OSError(errno, "mmap failed for shared ring")
+            raise OSError(err, "ftruncate failed for shared ring")
+        try:
+            os.fsync(fd)
+        except Exception:
+            close(fd)
+            try:
+                os.unlink(path_b)
+            except OSError:
+                pass
+            raise
+        base = mmap(NULL, total_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)
+        if base == <void*>-1:
+            err = errno
+            close(fd)
+            try:
+                os.unlink(path_b)
+            except OSError:
+                pass
+            raise OSError(err, "mmap failed for shared ring")
 
         self._fd = fd
         self._map_len = total_len
@@ -97,6 +115,7 @@ cdef class _SharedBytesRing(_ShmRingBase):
         self._hdr = <ShmHeader*>base
         self._data = <unsigned char*>base + _HEADER_SIZE
         self._owner = True
+        self._owner_pid = owner
         self._unlink_on_close = unlink_on_close
         self._spin_wait = spin_wait if spin_wait > 0 else 1024
         self._capacity = <u64>cap
@@ -108,7 +127,7 @@ cdef class _SharedBytesRing(_ShmRingBase):
         self._hdr.mask = <u64>(cap - 1)
         self._hdr.write_pos = 0
         self._hdr.read_pos = 0
-        self._hdr.producer_claim = 0
+        self._hdr.producer_claim = owner
         self._hdr.dropped_count = 0
         self._hdr.latest_insert_time_ns = 0
         self._hdr.latest_consume_time_ns = 0
@@ -118,6 +137,7 @@ cdef class _SharedBytesRing(_ShmRingBase):
         """Attach to an existing shared ring."""
         cdef:
             int fd
+            int err
             void* base
             size_t total_len
             u64 capacity
@@ -125,7 +145,8 @@ cdef class _SharedBytesRing(_ShmRingBase):
             object backing_len
         fd = open(path_b, O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
         if fd < 0:
-            raise OSError(errno, "open failed for shared ring")
+            err = errno
+            raise OSError(err, "open failed for shared ring")
         try:
             st = os.fstat(fd)
             backing_len = st.st_size
@@ -142,9 +163,10 @@ cdef class _SharedBytesRing(_ShmRingBase):
             close(fd)
             raise RuntimeError("Shared ring backing file too small for header")
         base = mmap(NULL, _HEADER_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)
-        if <long>base == -1:
+        if base == <void*>-1:
+            err = errno
             close(fd)
-            raise OSError(errno, "mmap header failed for shared ring")
+            raise OSError(err, "mmap header failed for shared ring")
         cdef ShmHeader* tmp_hdr = <ShmHeader*>base
         if atomic_load_acquire(&tmp_hdr.magic) != _MAGIC:
             munmap(base, _HEADER_SIZE)
@@ -175,9 +197,10 @@ cdef class _SharedBytesRing(_ShmRingBase):
         munmap(base, _HEADER_SIZE)
 
         base = mmap(NULL, total_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)
-        if <long>base == -1:
+        if base == <void*>-1:
+            err = errno
             close(fd)
-            raise OSError(errno, "mmap failed for shared ring")
+            raise OSError(err, "mmap failed for shared ring")
 
         self._fd = fd
         self._map_len = total_len
@@ -185,6 +208,7 @@ cdef class _SharedBytesRing(_ShmRingBase):
         self._hdr = <ShmHeader*>base
         self._data = <unsigned char*>base + _HEADER_SIZE
         self._owner = False
+        self._owner_pid = 0
         self._unlink_on_close = False
         self._spin_wait = spin_wait if spin_wait > 0 else 1024
         self._capacity = capacity
@@ -195,6 +219,11 @@ cdef class _SharedBytesRing(_ShmRingBase):
     def __len__(self) -> int:
         self._ensure_open()
         return <Py_ssize_t>_count(self._hdr, self._data, self._capacity)
+
+    @property
+    def ring_capacity(self) -> int:
+        """Actual power-of-two capacity in bytes of the ring."""
+        return self._capacity
 
     @property
     def dropped_count(self) -> int:
@@ -225,19 +254,28 @@ cdef class ShmSpscProducer(_SharedBytesRing):
     cdef u64 _last_insert_dropped
     cdef u64 _failed_inserts
 
-    def __cinit__(self, path: str, int capacity_bytes, *, bint create=True,
+    def __cinit__(self, path: str, Py_ssize_t capacity_bytes, *, bint create=True,
                   bint unlink_on_close=False, int spin_wait=1024) -> None:
+        cdef u64 owner
         if capacity_bytes < 0:
             raise ValueError("capacity_bytes must be >= 0")
+        if <u64>capacity_bytes > (<u64>1 << 62):
+            raise ValueError(
+                f"capacity_bytes exceeds maximum supported size (2**62): {capacity_bytes}"
+            )
+        if unlink_on_close and not create:
+            raise ValueError("unlink_on_close requires create=True")
         self._path_py = path
         path_b = path.encode()
+        owner = <u64>getpid()
         if create:
-            self._map_create(path_b, <u64>capacity_bytes, unlink_on_close, spin_wait)
+            self._map_create(path_b, <u64>capacity_bytes, unlink_on_close, spin_wait, owner)
+            self._lease_owner = owner
         else:
             self._map_attach(path_b, spin_wait)
-        if not shm_producer_claim(self._hdr, <u64>os.getpid()):
-            raise RuntimeError("Shared ring already has an active producer")
-        self._lease_owner = <u64>os.getpid()
+            if not shm_producer_claim(self._hdr, owner):
+                raise RuntimeError("Shared ring already has an active producer")
+            self._lease_owner = owner
         self._prod_ctx.hdr = self._hdr
         self._prod_ctx.data = self._data
         self._prod_ctx.capacity = self._capacity
@@ -247,7 +285,7 @@ cdef class ShmSpscProducer(_SharedBytesRing):
 
     cdef void _release_lease(self) noexcept:
         if self._base != NULL and self._lease_owner:
-            if self._lease_owner == <u64>os.getpid():
+            if self._lease_owner == <u64>getpid():
                 shm_producer_release(self._hdr, self._lease_owner)
             self._lease_owner = 0
 
@@ -256,11 +294,13 @@ cdef class ShmSpscProducer(_SharedBytesRing):
 
     cdef inline void _ensure_writer(self):
         self._ensure_open()
-        if self._lease_owner != <u64>os.getpid():
+        if self._lease_owner != <u64>getpid():
             raise RuntimeError("Inherited producer cannot write; attach a new producer")
 
     cpdef bint insert(self, bytes item):
         """Insert and report success. Inspect last_insert_dropped for loss."""
+        if item is None:
+            raise TypeError("Argument 'item' has incorrect type (expected bytes, got NoneType)")
         cdef int success
         self._ensure_writer()
         # Keep the GIL across the writer operation, so Python threads sharing
@@ -280,7 +320,9 @@ cdef class ShmSpscProducer(_SharedBytesRing):
             self._failed_inserts += 1
         return success == 1
 
-    cpdef bint insert_batch(self, list[bytes] items):
+    cpdef bint insert_batch(self, list items):
+        if items is None:
+            raise TypeError("Argument 'items' has incorrect type (expected list, got NoneType)")
         cdef bint success
         self._ensure_writer()
         success = _insert_batch(&self._prod_ctx, items, &self._last_insert_dropped)
@@ -325,16 +367,20 @@ cdef class ShmSpscConsumer(_SharedBytesRing):
         while True:
             self._ensure_open()
             result = _try_consume(&self._cons_ctx)
-            if result is not None:
+            if result is not None and result is not _RETRY_SENTINEL:
                 return result
             spins += 1
             if spins >= self._spin_wait:
-                _sched_yield()
+                with nogil:
+                    sched_yield()
                 spins = 0
 
-    cpdef int consume_into(self, bytearray dst):
+    cpdef Py_ssize_t consume_into(self, bytearray dst):
         """Copy via reusable scratch; destination changes only after retirement."""
-        cdef int copied, spins = 0
+        if dst is None:
+            raise TypeError("Argument 'dst' has incorrect type (expected bytearray, got NoneType)")
+        cdef Py_ssize_t copied
+        cdef int spins = 0
         while True:
             self._ensure_open()
             copied = _try_consume_into(&self._cons_ctx, dst, self._scratch)
@@ -342,29 +388,84 @@ cdef class ShmSpscConsumer(_SharedBytesRing):
                 return copied
             spins += 1
             if spins >= self._spin_wait:
-                _sched_yield()
+                with nogil:
+                    sched_yield()
                 spins = 0
 
-    cpdef int consume_all_into(self, list[bytearray] buffers):
-        cdef bytearray dst
-        cdef int copied, total = 0
+    cpdef Py_ssize_t consume_all_into(self, list buffers):
+        if buffers is None:
+            raise TypeError("Argument 'buffers' has incorrect type (expected list, got NoneType)")
+        cdef:
+            object raw_dst
+            bytearray dst
+            Py_ssize_t i, n = len(buffers)
+            Py_ssize_t copied, total = 0
+            u64 init_read, end_write
+            int ok, spins
         self._ensure_open()
-        for dst in buffers:
-            copied = _try_consume_into(&self._cons_ctx, dst, self._scratch)
-            if copied < 0:
-                break
-            total += 1
+        for i in range(n):
+            raw_dst = buffers[i]
+            if not isinstance(raw_dst, bytearray):
+                raise TypeError(
+                    f"Expected bytearray at index {i}, got {type(raw_dst).__name__}"
+                )
+        if n == 0:
+            return 0
+        with nogil:
+            ok = shm_snapshot_begin(&self._cons_ctx, &init_read, &end_write)
+        if not ok or init_read == end_write:
+            return 0
+        for i in range(n):
+            dst = <bytearray>buffers[i]
+            spins = 0
+            while True:
+                copied = _try_consume_into(
+                    &self._cons_ctx,
+                    dst,
+                    self._scratch,
+                    total > 0,
+                    end_write,
+                    total == 0,
+                )
+                if copied >= 0:
+                    total += 1
+                    break
+                if copied == _CONSUME_EMPTY or copied == _CONSUME_TOO_SMALL:
+                    return total
+                spins += 1
+                if spins >= self._spin_wait:
+                    with nogil:
+                        sched_yield()
+                    spins = 0
         return total
 
     cpdef list consume_all(self):
-        cdef list result = []
-        cdef object item
+        cdef:
+            list result = []
+            object item
+            u64 init_read, end_write
+            u64 max_msgs
+            int ok, spins = 0
         self._ensure_open()
-        while True:
-            item = _try_consume(&self._cons_ctx)
+        with nogil:
+            ok = shm_snapshot_begin(&self._cons_ctx, &init_read, &end_write)
+        if not ok or init_read == end_write:
+            return result
+        max_msgs = self._capacity >> 3
+        while <u64>len(result) < max_msgs:
+            item = _try_consume(&self._cons_ctx, -1, len(result) > 0, end_write)
+            if item is _RETRY_SENTINEL:
+                spins += 1
+                if spins >= self._spin_wait:
+                    with nogil:
+                        sched_yield()
+                    spins = 0
+                continue
             if item is None:
                 return result
             result.append(item)
+            spins = 0
+        return result
 
     cpdef list unwrapped(self):
         self._ensure_open()
@@ -379,9 +480,11 @@ cdef class ShmSpscConsumer(_SharedBytesRing):
         return items[len(items) - 1] if items else None
 
     cpdef bint contains(self, bytes item):
+        if item is None:
+            raise TypeError("Argument 'item' has incorrect type (expected bytes, got NoneType)")
         return item in self.unwrapped()
 
-    def __contains__(self, bytes item):
+    def __contains__(self, bytes item not None):
         return self.contains(item)
 
     def consume_iterable(self):
@@ -394,7 +497,7 @@ cdef class ShmSpscConsumer(_SharedBytesRing):
         while True:
             self._ensure_open()
             result = _try_consume(&self._cons_ctx)
-            if result is not None:
+            if result is not None and result is not _RETRY_SENTINEL:
                 return result
             await asyncio.sleep(0)
 
@@ -410,4 +513,6 @@ cdef class ShmSpscConsumer(_SharedBytesRing):
         return _full(self._hdr, self._capacity)
 
     cpdef void clear(self):
-        self.consume_all()
+        self._ensure_open()
+        with nogil:
+            shm_consumer_clear(&self._cons_ctx)

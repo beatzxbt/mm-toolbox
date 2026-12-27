@@ -289,3 +289,19 @@ class TestLargeDeltaBatches:
             book.get_asks_numpy().tolist(),
             book.get_bids_numpy().tolist(),
         ) == before
+
+    @pytest.mark.parametrize("tiny", [1e-309, 1e-320, 5e-324])
+    def test_rejects_tiny_tick_or_lot_size_with_infinite_reciprocal(self, tiny: float):
+        """M3: Subnormal/tiny tick_size or lot_size whose reciprocal overflows is rejected."""
+        with pytest.raises(ValueError, match="Invalid tick_size"):
+            PyAdvancedOrderbook(
+                tick_size=tiny,
+                lot_size=LOT_SIZE,
+                num_levels=16,
+            )
+        with pytest.raises(ValueError, match="Invalid lot_size"):
+            PyAdvancedOrderbook(
+                tick_size=TICK_SIZE,
+                lot_size=tiny,
+                num_levels=16,
+            )
