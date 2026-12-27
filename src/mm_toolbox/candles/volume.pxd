@@ -10,4 +10,5 @@ cdef class VolumeCandles(BaseCandles):
     #     bint store_trades=True
     # )
 
+    cdef void _validate_trades_for_initialize(self, list trades)
     cpdef void process_trade(self, object trade)

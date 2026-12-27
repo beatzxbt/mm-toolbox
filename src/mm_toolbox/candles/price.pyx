@@ -5,7 +5,7 @@ from the opening price of the current candle.
 """
 
 from mm_toolbox.candles.base cimport BaseCandles
-from libc.math cimport fmax, fmin, isfinite
+from libc.math cimport fabs, fmax, fmin, isfinite
 
 cdef class PriceCandles(BaseCandles):
     """Candle aggregator triggered by price movement.
@@ -15,8 +15,6 @@ cdef class PriceCandles(BaseCandles):
 
     Attributes:
         price_bucket (double): Price movement threshold.
-        upper_price_bound (double): Current upper trigger bound.
-        lower_price_bound (double): Current lower trigger bound.
     """
     def __init__(self, double price_bucket, int num_candles=1000, bint store_trades=True):
         """Initialize the price-based candle aggregator.
@@ -33,8 +31,11 @@ cdef class PriceCandles(BaseCandles):
             raise ValueError(f"Invalid price_bucket; expected >0 but got {price_bucket}")
         BaseCandles.__init__(self, num_candles, store_trades)
         self.price_bucket = price_bucket
-        self.upper_price_bound = 0.0
-        self.lower_price_bound = 0.0
+        self._open_price = 0.0
+
+    cdef void _reset_trigger_state(self):
+        """Reset cached opening price on history replay."""
+        self._open_price = 0.0
 
     cpdef void process_trade(self, object trade):
         """Process a single trade tick.
@@ -43,23 +44,23 @@ cdef class PriceCandles(BaseCandles):
             trade (Trade): The trade to ingest.
         """
         cdef:
-            double time_ms = trade.time_ms
+            object raw_time_ms = trade.time_ms
             bint is_buy = trade.is_buy
             double price = trade.price
             double size = trade.size
             double volume = price * size
+            double diff
+            bint triggered
 
-        if not self.accept_trade(time_ms, price, size):
+        if not self.accept_trade(raw_time_ms, price, size):
             return
 
         if self.latest_candle.num_trades == 0:
-            self.latest_candle.open_time_ms = time_ms
+            self.latest_candle.open_time_ms = raw_time_ms
             self.latest_candle.open_price = price
             self.latest_candle.high_price = price
             self.latest_candle.low_price = price
-
-            self.upper_price_bound = price + self.price_bucket
-            self.lower_price_bound = price - self.price_bucket
+            self._open_price = price
 
         self.latest_candle.high_price = fmax(self.latest_candle.high_price, price)
         self.latest_candle.low_price = fmin(self.latest_candle.low_price, price)
@@ -76,7 +77,12 @@ cdef class PriceCandles(BaseCandles):
         if self._store_trades:
             self.latest_candle.trades.append(trade)
         self.latest_candle.num_trades += 1
-        self.latest_candle.close_time_ms = time_ms
+        self.latest_candle.close_time_ms = raw_time_ms
 
-        if price > self.upper_price_bound or price < self.lower_price_bound:
+        diff = fabs(price - self._open_price)
+        if isfinite(diff):
+            triggered = diff > self.price_bucket
+        else:
+            triggered = fabs(price * 0.5 - self._open_price * 0.5) > self.price_bucket * 0.5
+        if triggered:
             self.insert_and_reset_candle()

@@ -6,6 +6,9 @@ comparison against a naive NumPy reference, historical value tracking, and
 edge cases (minimum window, constant values, large windows).
 """
 
+import math
+import sys
+
 import numpy as np
 import pytest
 
@@ -90,19 +93,23 @@ class TestSmaUpdate:
         assert result == pytest.approx(5.0, abs=1e-12)
 
     def test_update_against_naive_mean(self):
-        """Given 20 random updates, SMA matches a hand-rolled rolling window mean."""
+        """Given 20 random updates, SMA ``next()`` and ``update()`` match a rolling window mean."""
         window = 5
-        np.random.seed(42)
-        initial = np.random.randn(window)
-        updates = np.random.randn(20)
+        rng = np.random.default_rng(42)
+        initial = rng.standard_normal(window)
+        updates = rng.standard_normal(20)
         ma = SimpleMovingAverage(window=window)
         ma.initialize(initial)
         window_state = initial.copy()
         for new_val in updates:
-            result = ma.update(new_val)
-            window_state = np.append(window_state[1:], new_val)
-            expected = np.mean(window_state)
-            assert result == pytest.approx(expected, abs=1e-10)
+            sample = float(new_val)
+            projected = ma.next(sample)
+            result = ma.update(sample)
+            window_state = np.append(window_state[1:], sample)
+            expected = float(np.mean(window_state))
+            assert projected == pytest.approx(expected, abs=1e-12)
+            assert result == pytest.approx(expected, abs=1e-12)
+            assert projected == pytest.approx(result, abs=1e-12)
 
     def test_update_tracks_historical_values(self):
         """Given two updates, ``get_values()`` contains the rolling window of SMAs."""
@@ -143,3 +150,66 @@ class TestSmaEdgeCases:
         result = ma.initialize(values)
         expected = np.mean(values)
         assert result == pytest.approx(expected, abs=1e-10)
+
+    def test_long_stream_numerical_stability(self):
+        """Across 120,000 ticks, periodic resync keeps SMA near machine epsilon."""
+        window = 20
+        rng = np.random.default_rng(7)
+        stream = rng.uniform(50.0, 150.0, size=120_000)
+        ma = SimpleMovingAverage(window=window, is_fast=True)
+        ma.initialize(stream[:window])
+        for x in stream[window:]:
+            ma.update(float(x))
+        expected = math.fsum(stream[-window:]) / window
+        assert ma.get_value() == pytest.approx(expected, rel=1e-13)
+        next_sample = 123.456
+        expected_next = (math.fsum(stream[-(window - 1) :]) + next_sample) / window
+        assert ma.next(next_sample) == pytest.approx(expected_next, rel=1e-13)
+        assert ma.update(next_sample) == pytest.approx(expected_next, rel=1e-13)
+
+    @pytest.mark.parametrize("spike", [1e16, 1e17])
+    def test_transient_spike_cancellation_recovery_never_negative(self, spike: float):
+        """Strictly positive inputs with a transient huge spike never yield negative/zero SMA."""
+        window = 5
+        ma = SimpleMovingAverage(window=window)
+        ma.initialize(np.array([9.0, 9.0, 9.0, 9.0, 9.0], dtype=np.float64))
+        assert ma.update(spike) > 0.0
+        for _ in range(window - 1):
+            val = ma.update(1.0)
+            assert val > 0.0
+        # Next tick evicts the spike; both next() and update() must immediately recover to 1.0!
+        assert ma.next(1.0) == pytest.approx(1.0, abs=1e-12)
+        recovered = ma.update(1.0)
+        assert recovered == pytest.approx(1.0, abs=1e-12)
+        assert recovered > 0.0
+
+    def test_overflow_window_stays_finite_and_recovers(self):
+        """``[1e308, 1e308]`` does not lock SMA at ``inf``/``NaN`` and recovers cleanly."""
+        ma = SimpleMovingAverage(window=2)
+        init_val = ma.initialize(np.array([1e308, 1e308], dtype=np.float64))
+        assert math.isfinite(init_val)
+        assert init_val == pytest.approx(1e308, rel=1e-12)
+
+        assert ma.next(1.0) == pytest.approx(5e307, rel=1e-12)
+        mid = ma.update(1.0)
+        assert math.isfinite(mid)
+        assert mid == pytest.approx(5e307, rel=1e-12)
+
+        assert ma.next(1.0) == pytest.approx(1.0, abs=1e-12)
+        recovered = ma.update(1.0)
+        assert recovered == pytest.approx(1.0, abs=1e-12)
+
+        # Overflow triggered during update() from finite state also stays finite.
+        ma2 = SimpleMovingAverage(window=2)
+        ma2.initialize(np.array([1.0, 1e308], dtype=np.float64))
+        assert ma2.next(1e308) == pytest.approx(1e308, rel=1e-12)
+        assert ma2.update(1e308) == pytest.approx(1e308, rel=1e-12)
+        assert ma2.update(2.0) == pytest.approx(5e307, rel=1e-12)
+        assert ma2.update(4.0) == pytest.approx(3.0, abs=1e-12)
+
+        # Even [DBL_MAX] * 3 stays finite and accurate.
+        dbl_max = sys.float_info.max
+        ma3 = SimpleMovingAverage(window=3)
+        val3 = ma3.initialize(np.array([dbl_max, dbl_max, dbl_max], dtype=np.float64))
+        assert math.isfinite(val3)
+        assert val3 == pytest.approx(dbl_max, rel=1e-12)

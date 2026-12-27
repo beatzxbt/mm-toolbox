@@ -13,8 +13,10 @@ from collections import deque
 from typing import Iterator, Self, SupportsIndex
 from msgspec import Struct
 
-from libc.stdint cimport uint64_t as u64
-from libc.math cimport isfinite, INFINITY
+from cpython.long cimport PyLong_AsLongLongAndOverflow, PyLong_CheckExact
+from libc.float cimport DBL_MAX
+from libc.math cimport copysign, isfinite
+from libc.stdint cimport int64_t as i64, uint64_t as u64
 
 from mm_toolbox.ringbuffer.generic cimport GenericRingBuffer
 
@@ -142,21 +144,26 @@ cdef class BaseCandles:
 
     Attributes:
         latest_candle (Candle): The candle currently being built.
-        candle_push_event (object): Async event/future list for new candles.
     """
 
     def __cinit__(self):
         """Lightweight C-level construction."""
         self.latest_candle = Candle.empty()
+        self._num_candles = 0
         self.candle_push_event = []
-        self._last_trade_time_ms = -INFINITY
+        self._has_last_trade = False
+        self._last_time_is_i64 = False
+        self._last_trade_time_i64 = 0
+        self._last_trade_time_ms = None
         self._pending_dropped = 0
+        self._generation = 0
 
         # Reserved for VWAP, do not modify
         self.__cum_volume = 0.0
         self.__total_size = 0.0
+        self.__vwap_scale = 1.0
 
-    def __init__(self, u64 num_candles=1000, bint store_trades=True):
+    def __init__(self, int num_candles=1000, bint store_trades=True):
         """Initialize the ring buffer and trade storage setting.
 
         Args:
@@ -169,12 +176,13 @@ cdef class BaseCandles:
         """
         if num_candles <= 0:
             raise ValueError(f"Invalid number of candles; expected >0 but got {num_candles}")
-        self._ringbuffer = GenericRingBuffer(max_capacity=num_candles)
+        self._num_candles = num_candles
+        self._ringbuffer = GenericRingBuffer(max_capacity=num_candles, disable_async=True)
         self._store_trades = store_trades
         self._pending_candles = deque(maxlen=num_candles)
 
     cdef inline double calculate_vwap(self, double price, double size) noexcept nogil:
-        """Calculate the running VWAP.
+        """Calculate the running VWAP with overflow-safe power-of-two rescaling.
 
         Args:
             price (double): Trade price.
@@ -183,26 +191,113 @@ cdef class BaseCandles:
         Returns:
             double: Current volume-weighted average price.
         """
-        self.__cum_volume += price * size
-        self.__total_size += size
+        cdef:
+            double vol = (price * size) * self.__vwap_scale
+            double sz = size * self.__vwap_scale
+            double new_vol = self.__cum_volume + vol
+            double new_sz = self.__total_size + sz
+            double result
+
+        if not isfinite(new_vol) or not isfinite(new_sz):
+            self.__cum_volume *= 0.25
+            self.__total_size *= 0.25
+            self.__vwap_scale *= 0.25
+            vol *= 0.25
+            sz *= 0.25
+            new_vol = self.__cum_volume + vol
+            new_sz = self.__total_size + sz
+
+        self.__cum_volume = new_vol
+        self.__total_size = new_sz
         if self.__total_size > 0.0:
-            return self.__cum_volume / self.__total_size
+            result = self.__cum_volume / self.__total_size
+            if isfinite(result):
+                return result
+            return copysign(DBL_MAX, result)
         return 0.0
 
-    cdef inline bint accept_trade(self, double time_ms, double price, double size):
-        """Validate a trade, reject stale input, and advance stream time.
+    cdef inline bint _validate_trade_fields(
+        self,
+        object time_ms,
+        double price,
+        double size,
+        bint* out_is_i64,
+        i64* out_i64,
+    ) except -1:
+        """Validate trade numeric fields and extract exact int64 timestamp if representable."""
+        cdef:
+            int overflow = 0
+            i64 ts_i64 = 0
+            double ts_d
+
+        if not isfinite(price) or not isfinite(size) or size < 0.0 or not isfinite(price * size):
+            raise ValueError("Trade price and size must be finite, with nonnegative size")
+
+        if PyLong_CheckExact(time_ms):
+            ts_i64 = PyLong_AsLongLongAndOverflow(time_ms, &overflow)
+            if overflow == 0:
+                out_is_i64[0] = True
+                out_i64[0] = ts_i64
+                return True
+            out_is_i64[0] = False
+            out_i64[0] = 0
+            return True
+
+        out_is_i64[0] = False
+        out_i64[0] = 0
+        if isinstance(time_ms, int):
+            return True
+        try:
+            ts_d = <double>time_ms
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("Trade timestamp must be finite") from exc
+        if not isfinite(ts_d):
+            raise ValueError("Trade timestamp must be finite")
+        return True
+
+    cdef inline bint _check_trade_fresh(
+        self,
+        object time_ms,
+        double price,
+        double size,
+        bint* out_is_i64,
+        i64* out_i64,
+    ) except -1:
+        """Validate a trade and reject stale input without mutating stream time.
 
         Invalid values raise before changing state, including on stale input.
         Equal timestamps are accepted, even immediately after a candle closes.
         """
-        if not isfinite(price) or not isfinite(size) or size < 0.0 or not isfinite(price * size):
-            raise ValueError("Trade price and size must be finite, with nonnegative size")
-        if not isfinite(time_ms):
-            raise ValueError("Trade timestamp must be finite")
-        if time_ms < self._last_trade_time_ms:
-            return False
-        self._last_trade_time_ms = time_ms
+        self._validate_trade_fields(time_ms, price, size, out_is_i64, out_i64)
+        if self._has_last_trade:
+            if out_is_i64[0] and self._last_time_is_i64:
+                if out_i64[0] < self._last_trade_time_i64:
+                    return False
+            elif time_ms < self._last_trade_time_ms:
+                return False
         return True
+
+    cdef inline void _commit_trade_time(self, object time_ms, bint is_i64, i64 ts_i64) noexcept:
+        """Advance stream time after all trade validation and feasibility checks pass."""
+        self._has_last_trade = True
+        self._last_time_is_i64 = is_i64
+        self._last_trade_time_i64 = ts_i64
+        self._last_trade_time_ms = time_ms
+
+    cdef inline bint accept_trade(self, object time_ms, double price, double size) except -1:
+        """Validate a trade, reject stale input, and advance stream time."""
+        cdef:
+            bint is_i64 = False
+            i64 ts_i64 = 0
+
+        if not self._check_trade_fresh(time_ms, price, size, &is_i64, &ts_i64):
+            return False
+        self._commit_trade_time(time_ms, is_i64, ts_i64)
+        return True
+
+    cdef void _validate_trades_for_initialize(self, list trades):
+        """Hook for subclasses to validate batch feasibility before state reset."""
+        pass
 
     cdef void _reset_trigger_state(self):
         """Reset subclass trigger state when replaying a fresh history."""
@@ -219,13 +314,25 @@ cdef class BaseCandles:
         )
         self._ringbuffer.insert(closed_candle)
 
-        cdef object future
-        cdef bint delivered = False
-        for future in self.candle_push_event:
-            if not future.done():
-                future.set_result(closed_candle)
+        cdef:
+            list active_waiters
+            list waiter
+            list delivery_box
+            bint delivered = False
+
+        if self.candle_push_event:
+            active_waiters = []
+            for waiter in self.candle_push_event:
+                if not waiter[0].done():
+                    active_waiters.append(waiter)
+            self.candle_push_event = []
+            if active_waiters:
+                delivery_box = [len(active_waiters), self._generation]
+                for waiter in active_waiters:
+                    waiter[1] = delivery_box
+                    waiter[0].set_result(closed_candle)
                 delivered = True
-        self.candle_push_event = []
+
         if not delivered:
             if len(self._pending_candles) == self._pending_candles.maxlen:
                 self._pending_dropped += 1
@@ -234,6 +341,7 @@ cdef class BaseCandles:
         self.latest_candle.reset()
         self.__cum_volume = 0.0
         self.__total_size = 0.0
+        self.__vwap_scale = 1.0
 
     cpdef void initialize(self, list[object] trades):
         """Bootstrap candle state from a list of historical trades.
@@ -242,29 +350,43 @@ cdef class BaseCandles:
             trades (list[Trade]): Ordered list of trades to replay.
 
         Raises:
-            ValueError: If trades is empty or contains non-Trade objects.
+            ValueError: If trades is empty or contains invalid Trade objects.
         """
         if not trades:
             raise ValueError("Cannot initialize with an empty trade list.")
-        cdef object t
+
+        cdef:
+            object t
+            bint is_i64 = False
+            i64 ts_i64 = 0
+            list waiter
+
         for t in trades:
             if not isinstance(t, Trade):
                 raise ValueError(f"Invalid object typing in list; expected Trade but got {type(t)}")
+            self._validate_trade_fields(t.time_ms, t.price, t.size, &is_i64, &ts_i64)
 
+        self._validate_trades_for_initialize(trades)
+
+        self._generation += 1
         self.latest_candle.reset()
-        self._ringbuffer.clear()
+        self._ringbuffer = GenericRingBuffer(max_capacity=self._num_candles, disable_async=True)
         self._pending_candles.clear()
         self._pending_dropped = 0
-        for future in self.candle_push_event:
-            future.cancel()
+        for waiter in self.candle_push_event:
+            waiter[0].cancel()
         self.candle_push_event = []
-        self._last_trade_time_ms = -INFINITY
+        self._has_last_trade = False
+        self._last_time_is_i64 = False
+        self._last_trade_time_i64 = 0
+        self._last_trade_time_ms = None
         self._reset_trigger_state()
         self.__cum_volume = 0.0
         self.__total_size = 0.0
+        self.__vwap_scale = 1.0
 
-        for trade in trades:
-            self.process_trade(trade)
+        for t in trades:
+            self.process_trade(t)
 
     cpdef void process_trade(self, object trade):
         """Process a single trade tick.
@@ -324,7 +446,10 @@ cdef class BaseCandles:
         Returns:
             Candle: The next closed candle.
         """
-        cdef object future
+        cdef:
+            object future
+            list waiter
+            object delivery_box
         if self._pending_dropped:
             dropped = self._pending_dropped
             self._pending_dropped = 0
@@ -332,9 +457,21 @@ cdef class BaseCandles:
         if self._pending_candles:
             return self._pending_candles.popleft()
         future = asyncio.get_running_loop().create_future()
-        self.candle_push_event.append(future)
+        waiter = [future, None]
+        self.candle_push_event.append(waiter)
         try:
             return await future
+        except asyncio.CancelledError:
+            if future.done() and not future.cancelled():
+                delivery_box = waiter[1]
+                if delivery_box is not None and delivery_box[1] == self._generation:
+                    delivery_box[0] -= 1
+                    if delivery_box[0] == 0:
+                        if len(self._pending_candles) == self._pending_candles.maxlen:
+                            self._pending_dropped += 1
+                        else:
+                            self._pending_candles.appendleft(future.result())
+            raise
         finally:
-            if future in self.candle_push_event:
-                self.candle_push_event.remove(future)
+            if waiter in self.candle_push_event:
+                self.candle_push_event.remove(waiter)

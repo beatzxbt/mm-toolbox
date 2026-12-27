@@ -38,18 +38,18 @@ cdef class TickCandles(BaseCandles):
             trade (Trade): The trade to ingest.
         """
         cdef:
-            double time_ms = trade.time_ms
+            object raw_time_ms = trade.time_ms
             bint is_buy = trade.is_buy
             double price = trade.price
             double size = trade.size
             double volume = price * size
 
-        if not self.accept_trade(time_ms, price, size):
+        if not self.accept_trade(raw_time_ms, price, size):
             return
 
         # Initialize a new candle if this is the first trade
         if self.latest_candle.num_trades == 0:
-            self.latest_candle.open_time_ms = time_ms
+            self.latest_candle.open_time_ms = raw_time_ms
             self.latest_candle.open_price = price
             self.latest_candle.high_price = price
             self.latest_candle.low_price = price
@@ -71,7 +71,7 @@ cdef class TickCandles(BaseCandles):
         if self._store_trades:
             self.latest_candle.trades.append(trade)
         self.latest_candle.num_trades += 1
-        self.latest_candle.close_time_ms = time_ms
+        self.latest_candle.close_time_ms = raw_time_ms
 
         # Check if max ticks has been reached
         if self.latest_candle.num_trades >= self.ticks_per_bucket:

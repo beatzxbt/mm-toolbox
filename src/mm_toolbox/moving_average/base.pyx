@@ -57,30 +57,39 @@ cdef class MovingAverage:
 
         Returns:
             double: The initialized moving average value.
-        """
-        pass
 
-    cpdef double next(self, double value):
+        Raises:
+            NotImplementedError: Always; must be overridden by subclasses.
+        """
+        raise NotImplementedError("Subclasses must implement initialize()")
+
+    cpdef double next(self, double new_val):
         """Calculate the next value without updating internal state.
 
         Args:
-            value (double): New input value to evaluate.
+            new_val (double): New input value to evaluate.
 
         Returns:
             double: The next moving average value.
-        """
-        pass
 
-    cpdef double update(self, double value):
+        Raises:
+            NotImplementedError: Always; must be overridden by subclasses.
+        """
+        raise NotImplementedError("Subclasses must implement next()")
+
+    cpdef double update(self, double new_val):
         """Update the moving average with the next value.
 
         Args:
-            value (double): New input value to ingest.
+            new_val (double): New input value to ingest.
 
         Returns:
             double: The updated moving average value.
+
+        Raises:
+            NotImplementedError: Always; must be overridden by subclasses.
         """
-        pass
+        raise NotImplementedError("Subclasses must implement update()")
 
     cpdef double get_value(self):
         """Return the current moving average value.

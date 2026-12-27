@@ -169,8 +169,8 @@ class TestFastMode:
             else:
                 v_fast = ma_fast.update(price)
                 v_norm = ma_norm.update(price)
-            assert v_fast == pytest.approx(v_norm, abs=1e-5)
-            assert ma_fast.get_value() == pytest.approx(ma_norm.get_value(), abs=1e-5)
+            assert v_fast == v_norm
+            assert ma_fast.get_value() == ma_norm.get_value()
 
 
 # ---------------------------------------------------------------------------
@@ -206,18 +206,39 @@ class TestRealisticWorkflow:
         assert not np.isnan(ma.get_value())
 
     @pytest.mark.parametrize("ma_cls", MA_CLASSES, ids=MA_NAMES)
-    def test_values_monotonic_in_window(
-        self, ma_cls: type[MovingAverage], price_stream: np.ndarray
-    ):
-        """For a constant price the MA output should stabilise."""
+    def test_constant_stream_invariance(self, ma_cls: type[MovingAverage]):
+        """For a constant price, every MA remains constant to machine precision."""
         window = 10
         ma = _make_instance(ma_cls, window=window)
         ma.initialize(np.full(window, 50.0, dtype=np.float64))
+        if isinstance(ma, TimeExponentialMovingAverage):
+            set_time_ns(ma, 1_000_000_000)
+            for step in range(1, 101):
+                assert update_at(
+                    ma, 50.0, 1_000_000_000 + step * 500_000_000
+                ) == pytest.approx(50.0, abs=1e-12)
+        else:
+            for _ in range(100):
+                assert ma.update(50.0) == pytest.approx(50.0, abs=1e-12)
+        assert ma.get_value() == pytest.approx(50.0, abs=1e-12)
 
-        for _ in range(100):
-            ma.update(50.0)
-
-        assert ma.get_value() == pytest.approx(50.0, abs=1e-3)
+    @pytest.mark.parametrize("ma_cls", MA_CLASSES, ids=MA_NAMES)
+    def test_values_monotonic_in_window(self, ma_cls: type[MovingAverage]):
+        """Given a strictly increasing series, every MA output increases strictly."""
+        window = 5
+        ma = _make_instance(ma_cls, window=window)
+        init = np.arange(1.0, window + 1.0, dtype=np.float64)
+        outputs = [ma.initialize(init)]
+        if isinstance(ma, TimeExponentialMovingAverage):
+            set_time_ns(ma, 1_000_000_000)
+            for step, value in enumerate(range(window + 1, 40), start=1):
+                outputs.append(
+                    update_at(ma, float(value), 1_000_000_000 + step * 500_000_000)
+                )
+        else:
+            for value in range(window + 1, 40):
+                outputs.append(ma.update(float(value)))
+        assert np.all(np.diff(outputs) > 0.0)
 
 
 # ---------------------------------------------------------------------------

@@ -11,5 +11,7 @@ cdef class TimeCandles(BaseCandles):
     #     bint store_trades=True
     # )
 
+    cdef inline double _compute_next_close(self, double current_next_close, double time_ms_d, bint* should_close)
+    cdef void _validate_trades_for_initialize(self, list trades)
     cdef void _reset_trigger_state(self)
     cpdef void process_trade(self, object trade)
