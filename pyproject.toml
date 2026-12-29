@@ -86,7 +86,7 @@ dev = [
 ]
 build = [
     "build>=1.0.0",
-    "twine>=5.0.0",
+    "twine>=7.0.0",
     "cibuildwheel>=4.3.4,<5",
     "cryptography>=50.0.0; sys_platform == 'linux'",
     "filelock>=4.2.1",
