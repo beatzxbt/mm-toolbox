@@ -4,9 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
-## 1.0.0 (2026-12-27)
+## 1.0.1 (2026-12-28)
 
-Production release hardening across all modules, tests, static typing, packaging, and CI:
+First stable production PyPI release (versioned `1.0.1` because an earlier `1.0.0` upload was yanked on PyPI in January 2026). Includes full production-readiness hardening across all modules, tests, static typing, packaging, and CI:
 
 ### Orderbook
 - Reject `None` on Cython extension-type and required NumPy parameters in `AdvancedOrderbook` and `OrderbookLevels` with `TypeError` instead of out-of-bounds struct reads or silent empty-side overwrites.
