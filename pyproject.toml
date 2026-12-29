@@ -89,7 +89,7 @@ build = [
     "twine>=5.0.0",
     "cibuildwheel>=4.3.4,<5",
     "cryptography>=50.0.0; sys_platform == 'linux'",
-    "filelock>=4.2.1",
+    "filelock>=4.7.0",
     "urllib3>=2.8.0",
 ]
 
