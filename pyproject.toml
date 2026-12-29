@@ -74,7 +74,7 @@ environment = { MACOSX_DEPLOYMENT_TARGET = "11.0" }
 [dependency-groups]
 dev = [
     "ty>=0.0.7",
-    "pytest>=9.0.2",
+    "pytest>=9.2.0",
     "ruff>=0.14.9",
     "cython>=3.3.0",
     "uv>=0.13.4",
